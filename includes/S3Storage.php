@@ -96,6 +96,24 @@ class S3Storage implements StorageInterface {
         return 's3';
     }
 
+    /** Download a physical object key, bypassing the display/thumbnail URL aliases. */
+    public function downloadToFile(string $key, string $destination): bool {
+        try {
+            $result = $this->client->getObject([
+                'Bucket' => $this->bucket, 'Key' => $this->fullKey($key), 'SaveAs' => $destination,
+            ]);
+            clearstatcache(true, $destination);
+            $size = filesize($destination);
+            if (!$size || (isset($result['ContentLength']) && $size !== (int) $result['ContentLength'])) {
+                throw new RuntimeException('Incomplete storage download.');
+            }
+            return true;
+        } catch (AwsException $e) {
+            if ($e->getStatusCode() === 404 || $e->getAwsErrorCode() === 'NoSuchKey') return false;
+            throw $e;
+        }
+    }
+
     /** Short-lived original download with an attachment disposition, including custom endpoints. */
     public function downloadUrl(string $storagePath, string $filename): string {
         $filename = preg_replace('/[^a-zA-Z0-9._-]/', '_', $filename);

@@ -8,6 +8,10 @@
  */
 class MediaProcessor
 {
+    private const ITEM_IMAGE_NAME = '/^(img_\d+_[a-f0-9]{16})_(1200|2400)\.webp$/D';
+    private const DISPLAY_WIDTH = 2400;
+    private const THUMBNAIL_WIDTH = 400;
+    private const THUMBNAIL_QUALITY = 92;
 
     private PDO $db;
     private string $uploadRoot;
@@ -155,8 +159,8 @@ class MediaProcessor
             imagedestroy($src);
             return ['success' => false, 'message' => 'Unable to store original image.'];
         }
-        $webpName = $baseName . '_1200.webp';
-        $variantNames = [$baseName . '_200.webp', $baseName . '_640.webp', $webpName];
+        $webpName = $baseName . '_' . self::DISPLAY_WIDTH . '.webp';
+        $variantNames = [$baseName . '_' . self::THUMBNAIL_WIDTH . '.webp', $baseName . '_640.webp', $webpName];
         try {
             if ($this->storage && !$this->storage->put('original/' . $baseName . '.' . $origExt, $origPath, $mime)) {
                 throw new RuntimeException('Original storage failed.');
@@ -168,12 +172,12 @@ class MediaProcessor
                 if (!$thumbnailSource) throw new RuntimeException('Cropped image could not be decoded.');
             }
             try {
-                $this->saveVariant($thumbnailSource, imagesx($thumbnailSource), imagesy($thumbnailSource), 'thumbnails', $variantNames[0], 200, false);
+                $this->saveVariant($thumbnailSource, imagesx($thumbnailSource), imagesy($thumbnailSource), 'thumbnails', $variantNames[0], self::THUMBNAIL_WIDTH, self::THUMBNAIL_QUALITY);
             } finally {
                 if ($thumbnailSource !== $src) imagedestroy($thumbnailSource);
             }
-            $this->saveVariant($src, $origW, $origH, 'thumbnails', $variantNames[1], 640, false);
-            $this->saveVariant($src, $origW, $origH, 'thumbnails', $variantNames[2], 1200, false);
+            $this->saveVariant($src, $origW, $origH, 'thumbnails', $variantNames[1], 640);
+            $this->saveVariant($src, $origW, $origH, 'thumbnails', $variantNames[2], self::DISPLAY_WIDTH);
             if ($this->hasIsPrimary && $isPrimary) {
                 $this->db->prepare('UPDATE media SET is_primary = 0 WHERE item_id = ?')->execute([$itemId]);
             }
@@ -304,53 +308,86 @@ class MediaProcessor
 
             $this->db->prepare('DELETE FROM media WHERE id = ?')->execute([$mediaId]);
 
-            $filePath = (string) ($media['file_path'] ?? '');
-            $mediaType = (string) ($media['media_type'] ?? 'image');
-
-            if ($filePath !== '') {
-                if ($mediaType === 'pdf') {
-                    $this->deleteFileIfExists($this->uploadRoot . 'pdfs' . DIRECTORY_SEPARATOR . $filePath);
-                    if ($this->storage) {
-                        $this->storage->delete('pdfs/' . $filePath);
-                    }
-                } elseif ($mediaType === 'image') {
-                    if (preg_match('/^(img_\d+_[a-f0-9]{16})_1200\.webp$/', $filePath, $newMedia)) {
-                        foreach ([200, 640, 1200] as $size) {
-                            $path = 'thumbnails/' . $newMedia[1] . '_' . $size . '.webp';
-                            $this->deleteFileIfExists($this->uploadRoot . str_replace('/', DIRECTORY_SEPARATOR, $path));
-                            if ($this->storage) $this->storage->delete($path);
-                        }
-                        foreach (['jpg', 'png', 'gif', 'webp'] as $ext) {
-                            $path = 'original/' . $newMedia[1] . '.' . $ext;
-                            $this->deleteFileIfExists($this->uploadRoot . str_replace('/', DIRECTORY_SEPARATOR, $path));
-                            if ($this->storage) $this->storage->delete($path);
-                        }
-                        return ['success' => true, 'message' => 'Media deleted successfully.'];
-                    }
-                    foreach (['thumbnails', 'display', 'original'] as $dir) {
-                        foreach (glob($this->uploadRoot . $dir . DIRECTORY_SEPARATOR . pathinfo($filePath, PATHINFO_FILENAME) . '.*') ?: [] as $candidate) {
-                            $this->deleteFileIfExists($candidate);
-                        }
-                        if ($this->storage) {
-                            // Delete WebP variant from storage
-                            $this->storage->delete($dir . '/' . $filePath);
-                            // Also try original extension variants
-                            $fBase = pathinfo($filePath, PATHINFO_FILENAME);
-                            foreach (['jpg', 'png', 'gif', 'webp'] as $ext) {
-                                $this->storage->delete($dir . '/' . $fBase . '.' . $ext);
-                            }
-                        }
-                    }
-                }
-            }
-
+            $this->deleteUnreferencedFiles([$media]);
             return ['success' => true, 'message' => 'Media deleted successfully.'];
         } catch (\PDOException $e) {
             return ['success' => false, 'message' => 'DB error: ' . $e->getMessage()];
         }
     }
 
+    /** Physical keys used by cleanup, migration and archive exports. No URL aliases. */
+    public static function mediaStoragePaths(string $filename, string $type): array
+    {
+        if ($filename === '' || $filename === '.' || $filename === '..'
+            || preg_match('~[\\\\/:\x00]~', $filename)) return [];
+        if ($type === 'pdf') return ['pdfs/' . $filename];
+        if ($type !== 'image') return [];
+
+        $base = self::itemImageBaseName($filename);
+        if ($base !== null) {
+            $paths = [];
+            foreach (['thumbnails', 'card', 'display'] as $variant) {
+                $paths[] = self::variantStoragePath($filename, $variant);
+            }
+            foreach (['jpg', 'png', 'gif', 'webp'] as $extension) {
+                $paths[] = 'original/' . $base . '.' . $extension;
+            }
+            return $paths;
+        }
+
+        $paths = ['thumbnails/' . $filename, 'display/' . $filename];
+        $stem = pathinfo($filename, PATHINFO_FILENAME);
+        foreach (['original', 'originals'] as $folder) {
+            $paths[] = $folder . '/' . $filename;
+            foreach (['jpg', 'jpeg', 'png', 'gif', 'webp'] as $extension) {
+                $paths[] = $folder . '/' . $stem . '.' . $extension;
+            }
+        }
+        return array_values(array_unique($paths));
+    }
+
+    /** Clean up only after rows are removed. Imported items can share the same file. */
+    public function deleteUnreferencedFiles(array $rows): void
+    {
+        foreach (array_chunk($rows, 500) as $batch) {
+            // Two generations of an image can share an original and a 640px card.
+            $names = $paths = [];
+            foreach ($batch as $media) {
+                $name = (string) $media['file_path'];
+                $type = $media['media_type'] ?? 'image';
+                $names[$name] = true;
+                $base = self::itemImageBaseName($name);
+                if ($base !== null) {
+                    $names[$base . '_1200.webp'] = $names[$base . '_2400.webp'] = true;
+                }
+                foreach (self::mediaStoragePaths($name, $type) as $path) {
+                    $paths[$path] = true;
+                    if ($base === null && str_starts_with($path, 'original/')) $names[basename($path)] = true;
+                }
+            }
+            if (!$paths) continue;
+            $marks = implode(',', array_fill(0, count($names), '?'));
+            $stmt = $this->db->prepare("SELECT DISTINCT file_path, media_type FROM media WHERE file_path IN ($marks)");
+            $stmt->execute(array_keys($names));
+            while ($retained = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                foreach (self::mediaStoragePaths($retained['file_path'], $retained['media_type'] ?? 'image') as $path) {
+                    unset($paths[$path]);
+                }
+            }
+            foreach ($paths as $path => $_) {
+                $this->deleteFileIfExists($this->uploadRoot . str_replace('/', DIRECTORY_SEPARATOR, $path));
+                if ($this->storage) $this->storage->delete($path);
+            }
+        }
+    }
+
     // ── Static helpers ───────────────────────────────────────────────────────
+
+    /** Read-only compatibility for installations predating the thumbnail folder rename. */
+    public static function legacyThumbnailPath(string $filename): string
+    {
+        return 'thumbs/' . $filename;
+    }
 
     /**
      * Extract an 11-char YouTube video ID from any standard YouTube URL format.
@@ -373,20 +410,27 @@ class MediaProcessor
             return 'https://www.youtube.com/embed/' . htmlspecialchars($filename);
         }
 
+        $itemImage = $mediaType === 'image' && self::itemImageBaseName($filename) !== null;
         $storagePath = $mediaType === 'pdf' ? 'pdfs/' . $filename : self::variantStoragePath($filename, $variant);
         if ($mediaType === 'image' && in_array($variant, ['original', 'originals', 'full'], true)) {
             $storagePath = self::originalStoragePath($filename, $storage) ?? self::variantStoragePath($filename, 'display');
         }
-        if ($mediaType === 'image' && $variant === 'thumbnails'
-            && !preg_match('/^img_\d+_[a-f0-9]{16}_1200\.webp$/', $filename)) {
-            if ($storage && !$storage->exists($storagePath) && $storage->exists('thumbs/' . $filename)) {
-                $storagePath = 'thumbs/' . $filename;
+        if ($mediaType === 'image' && $variant === 'thumbnails' && !$itemImage) {
+            $legacy = self::legacyThumbnailPath($filename);
+            if ($storage && !$storage->exists($storagePath) && $storage->exists($legacy)) {
+                $storagePath = $legacy;
             } elseif (!$storage && !is_file(__DIR__ . '/../uploads/' . $storagePath)
-                && is_file(__DIR__ . '/../uploads/thumbs/' . $filename)) {
-                $storagePath = 'thumbs/' . $filename;
+                && is_file(__DIR__ . '/../uploads/' . $legacy)) {
+                $storagePath = $legacy;
             }
         }
-        if ($storage) return $storage->url($storagePath);
+        if ($storage) {
+            // The storage adapters treat a media row name in thumbnails/ as a thumbnail request.
+            if ($itemImage && $storagePath === 'thumbnails/' . $filename) {
+                $storagePath = 'display/' . $filename;
+            }
+            return $storage->url($storagePath);
+        }
         return SITE_URL . '/uploads/' . implode('/', array_map('rawurlencode', explode('/', $storagePath)));
     }
 
@@ -398,8 +442,9 @@ class MediaProcessor
         $cacheKey = ($storage ? spl_object_id($storage) : 0) . ':' . $filename;
         if (array_key_exists($cacheKey, $resolved)) return $resolved[$cacheKey];
         $candidates = [];
-        if (preg_match('/^(img_\d+_[a-f0-9]{16})_1200\.webp$/', $filename, $match)) {
-            foreach (['jpg', 'png', 'webp', 'gif'] as $ext) $candidates[] = 'original/' . $match[1] . '.' . $ext;
+        $baseName = self::itemImageBaseName($filename);
+        if ($baseName !== null) {
+            foreach (['jpg', 'png', 'webp', 'gif'] as $ext) $candidates[] = 'original/' . $baseName . '.' . $ext;
         }
         foreach (['original', 'originals'] as $folder) $candidates[] = $folder . '/' . $filename;
         $root = defined('ABSPATH') ? ABSPATH : dirname(__DIR__);
@@ -414,15 +459,47 @@ class MediaProcessor
         return SITE_URL . '/media/' . $mediaId . '/original?download=1';
     }
 
+    public static function itemImageBaseName(string $filename): ?string
+    {
+        return preg_match(self::ITEM_IMAGE_NAME, $filename, $match) ? $match[1] : null;
+    }
+
+    /** Width descriptors must match the encoded pixels. The upload pipeline never upscales. */
+    public static function galleryImage(string $filename, ?string $dimensions, ?StorageInterface $storage): array
+    {
+        $display = self::url($filename, 'display', 'image', $storage);
+        $single = ['src' => $display, 'srcset' => null];
+        if (!preg_match(self::ITEM_IMAGE_NAME, $filename, $match)) return $single;
+        $limit = (int) $match[2];
+        $cardWidth = $displayWidth = 0;
+        if (preg_match('/^(\d+)\s*[xX]\s*(\d+)$/D', trim($dimensions ?? ''), $size)) {
+            $width = (int) $size[1];
+            // Older portrait variants may have been capped by height during migration.
+            if ($limit === self::DISPLAY_WIDTH || $width >= (int) $size[2]) {
+                $cardWidth = min($width, 640);
+                $displayWidth = min($width, $limit);
+            }
+        }
+        if (!$displayWidth) {
+            $root = (defined('ABSPATH') ? ABSPATH : dirname(__DIR__)) . '/uploads/';
+            $cardWidth = @getimagesize($root . self::variantStoragePath($filename, 'card'))[0] ?? 0;
+            $displayWidth = @getimagesize($root . self::variantStoragePath($filename, 'display'))[0] ?? 0;
+        }
+        if (!$cardWidth || $displayWidth <= $cardWidth) return $single;
+        $card = self::url($filename, 'card', 'image', $storage);
+        return ['src' => $card, 'srcset' => "$card {$cardWidth}w, $display {$displayWidth}w"];
+    }
+
     public static function variantStoragePath(string $filename, string $variant = 'display'): string
     {
-        if (preg_match('/^img_\d+_[a-f0-9]{16}_1200\.webp$/', $filename)) {
-            $size = match ($variant) {
-                'thumbnails', 'thumbnail' => 200,
-                'card' => 640,
-                default => 1200,
+        if (preg_match(self::ITEM_IMAGE_NAME, $filename, $match)) {
+            $thumbnailWidth = (int) $match[2] === self::DISPLAY_WIDTH ? self::THUMBNAIL_WIDTH : 200;
+            $variantName = match ($variant) {
+                'thumbnails', 'thumbnail' => $match[1] . '_' . $thumbnailWidth . '.webp',
+                'card' => $match[1] . '_640.webp',
+                default => $filename,
             };
-            return 'thumbnails/' . substr($filename, 0, -10) . '_' . $size . '.webp';
+            return 'thumbnails/' . $variantName;
         }
 
         $subdir = $variant === 'card' ? 'display' : $variant;
@@ -437,11 +514,9 @@ class MediaProcessor
 
     public static function normalizeStoragePath(string $path): string
     {
-        if (preg_match('#^thumbnails/(img_\d+_[a-f0-9]{16}_1200\.webp)$#', $path, $match)) {
-            return self::variantStoragePath($match[1], 'thumbnails');
-        }
-        if (preg_match('#^display/(img_\d+_[a-f0-9]{16}_1200\.webp)$#', $path, $match)) {
-            return 'thumbnails/' . $match[1];
+        if (preg_match('#^(thumbnails|display)/([^/]+)$#D', $path, $match)
+            && self::itemImageBaseName($match[2]) !== null) {
+            return self::variantStoragePath($match[2], $match[1]);
         }
         return $path;
     }
@@ -454,9 +529,12 @@ class MediaProcessor
         $known = $this->db->query("SELECT file_path FROM media")->fetchAll(\PDO::FETCH_COLUMN);
         $knownSet = array_flip($known);
         foreach ($known as $filename) {
-            if (preg_match('/^(img_\d+_[a-f0-9]{16})_1200\.webp$/', $filename, $newMedia)) {
-                foreach ([200, 640] as $size) $knownSet[$newMedia[1] . '_' . $size . '.webp'] = true;
-                foreach (['jpg', 'png', 'gif', 'webp'] as $ext) $knownSet[$newMedia[1] . '.' . $ext] = true;
+            $baseName = self::itemImageBaseName($filename);
+            if ($baseName !== null) {
+                foreach (['thumbnails', 'card'] as $variant) {
+                    $knownSet[basename(self::variantStoragePath($filename, $variant))] = true;
+                }
+                foreach (['jpg', 'png', 'gif', 'webp'] as $ext) $knownSet[$baseName . '.' . $ext] = true;
             }
         }
         // Biography photos are referenced by people rather than the media table.
@@ -509,25 +587,21 @@ class MediaProcessor
 
     // ── Private GD helpers ───────────────────────────────────────────────────
 
-    private function saveVariant($src, int $srcW, int $srcH, string $folder, string $fn, int $targetW, bool $cropSquare): void
+    private function saveVariant($src, int $srcW, int $srcH, string $folder, string $fn, int $targetW, int $quality = 85): void
     {
         $path = $this->uploadRoot . $folder . DIRECTORY_SEPARATOR . $fn;
-        if ($cropSquare) {
-            $img = $this->smartCropSquare($src, $srcW, $srcH, $targetW);
-        } else {
-            $ratio = min(1, $targetW / $srcW);
-            $newW = (int) round($srcW * $ratio);
-            $newH = (int) round($srcH * $ratio);
-            $img = imagecreatetruecolor($newW, $newH);
-            $this->preserveAlpha($img);
-            imagecopyresampled($img, $src, 0, 0, 0, 0, $newW, $newH, $srcW, $srcH);
-        }
+        $ratio = min(1, $targetW / $srcW);
+        $newW = (int) round($srcW * $ratio);
+        $newH = max(1, (int) round($srcH * $ratio));
+        $img = imagecreatetruecolor($newW, $newH);
+        $this->preserveAlpha($img);
+        imagecopyresampled($img, $src, 0, 0, 0, 0, $newW, $newH, $srcW, $srcH);
 
         if (class_exists('HookRegistry')) {
             $img = HookRegistry::applyFilters('after_image_resize', $img, $folder);
         }
 
-        $saved = imagewebp($img, $path, 85);
+        $saved = imagewebp($img, $path, $quality);
         imagedestroy($img);
         if (!$saved) throw new RuntimeException('WebP encoding failed.');
 
@@ -537,23 +611,6 @@ class MediaProcessor
                 throw new RuntimeException('Variant storage failed.');
             }
         }
-    }
-
-    private function smartCropSquare($src, int $srcW, int $srcH, int $size)
-    {
-        $ratio = max($size / $srcW, $size / $srcH);
-        $scaledW = (int) round($srcW * $ratio);
-        $scaledH = (int) round($srcH * $ratio);
-        $tmp = imagecreatetruecolor($scaledW, $scaledH);
-        $this->preserveAlpha($tmp);
-        imagecopyresampled($tmp, $src, 0, 0, 0, 0, $scaledW, $scaledH, $srcW, $srcH);
-        $x = (int) (($scaledW - $size) / 2);
-        $y = (int) (($scaledH - $size) / 2);
-        $dst = imagecreatetruecolor($size, $size);
-        $this->preserveAlpha($dst);
-        imagecopy($dst, $tmp, 0, 0, $x, $y, $size, $size);
-        imagedestroy($tmp);
-        return $dst;
     }
 
     private function preserveAlpha($img): void

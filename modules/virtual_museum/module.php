@@ -180,183 +180,232 @@ class VirtualMuseumModule extends BaseModule
         }
     }
 
-    /**
-     * Resolve the concrete item payload for an exhibition, ready for JSON output.
-     * Dynamic sources (category/collection/tag) resolve live, so new items appear
-     * automatically; only 'manual' reads the pivot table.
-     */
-    public function resolveItems(array $ex): array
+    /** Only fetch descriptions and format URLs for objects actually hung in the room. */
+    public function resolveItems(array $ex, ?array $sources = null, ?array $overrides = null): array
     {
-        $limit = max(1, min(100, (int) ($ex['item_limit'] ?? 40)));
-        $candidates = [];
-        $sources = $this->getExhibitionSources((int) $ex['id'], $ex);
+        $id = (int) $ex['id'];
+        $selection = $this->selectExhibitions([$ex], $sources === null ? null : [$id => $sources],
+            $overrides === null ? null : [$id => $overrides])[$id]['items'];
+        if (!$selection) return [];
 
-        foreach ($sources as $sourceOrder => $source) {
-            foreach ($this->fetchSourceItems($source) as $nativeOrder => $row) {
-                if (empty($row['img'])) continue;
-                $row['source_order'] = (int) ($source['sort_order'] ?? $sourceOrder);
-                $row['native_order'] = $nativeOrder;
-                $candidates[] = $row;
+        $ids = array_column($selection, 'id');
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->pdo->prepare("SELECT id, title, reg_number, production_date, credit_line, physical_description
+            FROM items WHERE is_visible = 1 AND id IN ($marks)");
+        $stmt->execute($ids);
+        $details = array_column($stmt->fetchAll(PDO::FETCH_ASSOC), null, 'id');
+        $items = [];
+        foreach ($selection as $row) {
+            if (isset($details[$row['id']])) $items[] = $this->formatItemPayload($row + $details[$row['id']]);
+        }
+        return $items;
+    }
+
+    public function exhibitionSummaries(array $exhibitions): array
+    {
+        $summaries = [];
+        foreach (array_chunk($exhibitions, 50) as $batch) {
+            foreach ($this->selectExhibitions($batch) as $id => $selection) {
+                $items = $selection['items'];
+                $summaries[$id] = [
+                    'cover' => $items ? $this->mediaUrl('card', $items[0]['img']) : null,
+                    'item_count' => count($items),
+                    'source_count' => $selection['source_count'],
+                ];
             }
         }
-
-        $overrides = $this->getItemOverrides((int) $ex['id']);
-        $manualIds = [];
-        foreach ($overrides as $itemId => $override) {
-            if (($override['selection_state'] ?? 'include') === 'include') $manualIds[] = (int) $itemId;
-        }
-        foreach ($this->fetchItemsByIds($manualIds) as $nativeOrder => $row) {
-            if (empty($row['img'])) continue;
-            $row['source_order'] = PHP_INT_MAX - 1;
-            $row['native_order'] = $nativeOrder;
-            $candidates[] = $row;
-        }
-
-        return array_map([$this, 'formatItemPayload'], VirtualMuseumItemSelection::resolve($candidates, $overrides, $limit));
+        return $summaries;
     }
 
     public function getExhibitionSources(int $exhibitionId, ?array $legacy = null): array
     {
+        return $this->sourcesFor([['id' => $exhibitionId] + ($legacy ?? [])])[$exhibitionId];
+    }
+
+    private function sourcesFor(array $exhibitions): array
+    {
+        $ids = array_column($exhibitions, 'id');
+        $sources = array_fill_keys($ids, []);
         if ($this->tableExists('museum_exhibition_sources')) {
-            try {
-                $stmt = $this->pdo->prepare(
-                    "SELECT source_type, source_id, sort_order FROM museum_exhibition_sources
-                     WHERE exhibition_id = ? ORDER BY sort_order, id"
-                );
-                $stmt->execute([$exhibitionId]);
-                $sources = $stmt->fetchAll(PDO::FETCH_ASSOC);
-                if ($sources) return $sources;
-            } catch (\PDOException $e) {
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $this->pdo->prepare("SELECT exhibition_id, source_type, source_id, sort_order
+                FROM museum_exhibition_sources WHERE exhibition_id IN ($marks) ORDER BY exhibition_id, sort_order, id");
+            $stmt->execute($ids);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                $id = (int) $row['exhibition_id'];
+                unset($row['exhibition_id']);
+                $sources[$id][] = $row;
             }
         }
-        if ($legacy && in_array($legacy['source_type'] ?? '', ['category', 'collection', 'tag'], true) && !empty($legacy['source_id'])) {
-            return [['source_type' => $legacy['source_type'], 'source_id' => (int) $legacy['source_id'], 'sort_order' => 0]];
+        foreach ($exhibitions as $ex) {
+            $id = (int) $ex['id'];
+            if (!$sources[$id] && in_array($ex['source_type'] ?? '', ['category','collection','tag'], true) && !empty($ex['source_id'])) {
+                $sources[$id][] = ['source_type' => $ex['source_type'], 'source_id' => (int) $ex['source_id'], 'sort_order' => 0];
+            }
         }
-        return [];
+        return $sources;
     }
 
     public function getExhibitionOverrides(int $exhibitionId): array
     {
-        return $this->getItemOverrides($exhibitionId);
+        return $this->overridesFor([$exhibitionId])[$exhibitionId];
     }
 
-    private function fetchSourceItems(array $source): array
+    private function overridesFor(array $ids): array
     {
-        $type = $source['source_type'] ?? '';
-        $sourceId = (int) ($source['source_id'] ?? 0);
-        if ($sourceId <= 0) return [];
-        $joins = '';
-        $where = '';
-        $order = 'i.id DESC';
-        if ($type === 'category') {
-            $where = 'i.category_id = ?';
-        } elseif ($type === 'collection' && $this->tableExists('collection_items')) {
-            $joins = ' JOIN collection_items ci ON ci.item_id = i.id';
-            $where = 'ci.collection_id = ?';
-            $order = 'ci.sort_order ASC, i.id DESC';
-        } elseif ($type === 'tag' && $this->tableExists('item_tag')) {
-            $joins = ' JOIN item_tag it ON it.item_id = i.id';
-            $where = 'it.tag_id = ?';
-        } else {
-            return [];
-        }
-        return $this->fetchItemRows($joins, $where, [$sourceId], $order);
-    }
-
-    private function fetchItemsByIds(array $ids): array
-    {
-        $ids = array_values(array_unique(array_filter(array_map('intval', $ids))));
-        if (!$ids) return [];
-        $placeholders = implode(',', array_fill(0, count($ids), '?'));
-        $rows = $this->fetchItemRows('', "i.id IN ({$placeholders})", $ids, 'i.id DESC');
-        $positions = array_flip($ids);
-        usort($rows, static fn(array $a, array $b): int => ($positions[(int) $a['id']] ?? PHP_INT_MAX) <=> ($positions[(int) $b['id']] ?? PHP_INT_MAX));
-        return $rows;
-    }
-
-    private function fetchItemRows(string $joins, string $where, array $params, string $order): array
-    {
-        $ord = $this->mediaOrderClause();
-        $imgSub = "(SELECT file_path FROM media WHERE item_id = i.id AND media_type = 'image' ORDER BY {$ord} LIMIT 1)";
-        $dimSub = "(SELECT dimensions FROM media WHERE item_id = i.id AND media_type = 'image' ORDER BY {$ord} LIMIT 1)";
-        try {
-            $stmt = $this->pdo->prepare(
-                "SELECT DISTINCT i.id, i.title, i.reg_number, i.production_date, i.credit_line, i.physical_description,
-                        {$imgSub} AS img, {$dimSub} AS dims
-                 FROM items i{$joins} WHERE i.is_visible = 1 AND {$where}
-                 ORDER BY {$order} LIMIT 500"
-            );
-            $stmt->execute($params);
-            return $stmt->fetchAll(PDO::FETCH_ASSOC);
-        } catch (\PDOException $e) {
-            return [];
-        }
-    }
-
-    private function getItemOverrides(int $exhibitionId): array
-    {
-        $out = [];
-        try {
-            $stateSql = $this->columnExists('museum_exhibition_items', 'selection_state')
-                ? 'selection_state' : "'include' AS selection_state";
-            $stmt = $this->pdo->prepare("SELECT item_id, {$stateSql}, sort_order FROM museum_exhibition_items WHERE exhibition_id = ?");
-            $stmt->execute([$exhibitionId]);
-            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
-                $out[(int) $row['item_id']] = [
-                    'selection_state' => $row['selection_state'] === 'exclude' ? 'exclude' : 'include',
-                    'sort_order' => $row['sort_order'] === null ? null : (int) $row['sort_order'],
-                ];
-            }
-        } catch (\PDOException $e) {
+        $out = array_fill_keys($ids, []);
+        $state = $this->columnExists('museum_exhibition_items', 'selection_state')
+            ? 'selection_state' : "'include' AS selection_state";
+        $marks = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $this->pdo->prepare("SELECT exhibition_id, item_id, $state, sort_order
+            FROM museum_exhibition_items WHERE exhibition_id IN ($marks) ORDER BY exhibition_id, item_id");
+        $stmt->execute($ids);
+        while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $out[$row['exhibition_id']][(int) $row['item_id']] = [
+                'selection_state' => $row['selection_state'] === 'exclude' ? 'exclude' : 'include',
+                'sort_order' => $row['sort_order'] === null ? null : (int) $row['sort_order'],
+            ];
         }
         return $out;
     }
 
+    /** Resolve each shared source once per batch. Keep curation and limits local to each room. */
+    private function selectExhibitions(array $exhibitions, ?array $sources = null, ?array $overrides = null): array
+    {
+        $sources ??= $this->sourcesFor($exhibitions);
+        $overrides ??= $this->overridesFor(array_column($exhibitions, 'id'));
+        $unique = $manualIds = [];
+        foreach ($sources as $list) {
+            foreach ($list as $source) {
+                $unique[$source['source_type'] . ':' . $source['source_id']] = $source;
+            }
+        }
+        foreach ($overrides as $list) {
+            foreach ($list as $itemId => $row) {
+                if ($row['selection_state'] === 'include') $manualIds[$itemId] = $itemId;
+            }
+        }
+        $bySource = $this->sourceRows($unique);
+        $manual = [];
+        foreach (array_chunk($manualIds, 500) as $ids) {
+            $marks = implode(',', array_fill(0, count($ids), '?'));
+            $stmt = $this->pdo->prepare("SELECT i.id, m.file_path AS img, m.dimensions AS dims
+                FROM items i " . $this->imageJoin() . " WHERE i.is_visible = 1 AND i.id IN ($marks)");
+            $stmt->execute($ids);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) $manual[$row['id']] = $row;
+        }
+
+        $result = [];
+        foreach ($exhibitions as $ex) {
+            $id = (int) $ex['id'];
+            $candidates = [];
+            foreach ($sources[$id] as $index => $source) {
+                $key = $source['source_type'] . ':' . $source['source_id'];
+                foreach ($bySource[$key] ?? [] as $order => $row) {
+                    $candidates[] = $row + ['source_order' => $source['sort_order'] ?? $index, 'native_order' => $order];
+                }
+            }
+            $order = 0;
+            foreach ($overrides[$id] as $itemId => $override) {
+                if ($override['selection_state'] === 'include' && isset($manual[$itemId])) {
+                    $candidates[] = $manual[$itemId] + ['source_order' => PHP_INT_MAX - 1, 'native_order' => $order++];
+                }
+            }
+            $result[$id] = [
+                'source_count' => count($sources[$id]),
+                'items' => VirtualMuseumItemSelection::resolve($candidates, $overrides[$id], (int) ($ex['item_limit'] ?? 40)),
+            ];
+        }
+        return $result;
+    }
+
+    /** Select one media row for both the path and dimensions, with deterministic primary-image ordering. */
+    private function imageJoin(): string
+    {
+        $order = $this->mediaOrderClause();
+        return " JOIN media m ON m.id = (SELECT id FROM media WHERE item_id = i.id AND media_type = 'image'
+            ORDER BY $order LIMIT 1) AND m.file_path <> '' ";
+    }
+
+    /** Limit each source independently, including on MySQL versions without window functions. */
+    private function sourceRows(array $unique): array
+    {
+        $rows = [];
+        foreach (array_chunk($unique, 20, true) as $batch) {
+            $parts = $params = $keys = [];
+            foreach ($batch as $key => $source) {
+                $join = '';
+                $position = '0';
+                $type = $source['source_type'];
+                if ($type === 'category') {
+                    $where = 'i.category_id = ?';
+                } elseif ($type === 'collection' && $this->tableExists('collection_items')) {
+                    $join = ' JOIN collection_items ci ON ci.item_id = i.id';
+                    $where = 'ci.collection_id = ?';
+                    $position = 'ci.sort_order';
+                } elseif ($type === 'tag' && $this->tableExists('item_tag')) {
+                    $join = ' JOIN item_tag it ON it.item_id = i.id';
+                    $where = 'it.tag_id = ?';
+                } else {
+                    continue;
+                }
+                $index = count($keys);
+                $keys[] = $key;
+                $params[] = (int) $source['source_id'];
+                $parts[] = "SELECT * FROM (SELECT $index AS src, i.id, m.file_path AS img, m.dimensions AS dims,
+                    $position AS position_in_source FROM items i $join " . $this->imageJoin() . "
+                    WHERE i.is_visible = 1 AND $where ORDER BY position_in_source, i.id DESC LIMIT 500) AS source_rows";
+            }
+            if (!$parts) continue;
+            $stmt = $this->pdo->prepare(implode(' UNION ALL ', $parts) . ' ORDER BY src, position_in_source, id DESC');
+            $stmt->execute($params);
+            while ($row = $stmt->fetch(PDO::FETCH_ASSOC)) {
+                $key = $keys[$row['src']];
+                unset($row['src'], $row['position_in_source']);
+                $rows[$key][] = $row;
+            }
+        }
+        return $rows;
+    }
+
     private function formatItemPayload(array $row): array
     {
-        global $storage;
         $file = $row['img'];
-        $display = isset($storage) ? $storage->url('display/' . $file) : SITE_URL . '/uploads/display/' . rawurlencode($file);
-        $thumb = isset($storage) ? $storage->url('thumbnails/' . $file) : SITE_URL . '/uploads/thumbnails/' . rawurlencode($file);
+        $display = $this->mediaUrl('display', $file);
+        $thumb = $this->mediaUrl('thumbnails', $file);
         $ratio = null;
         if (!empty($row['dims']) && preg_match('/^(\d+)\s*[xX]\s*(\d+)$/', trim($row['dims']), $dm) && (int) $dm[2] > 0) {
             $ratio = round((int) $dm[1] / (int) $dm[2], 4);
         }
         $desc = trim(strip_tags($row['physical_description'] ?? ''));
-        if (function_exists('mb_substr') && mb_strlen($desc) > 320) $desc = mb_substr($desc, 0, 317) . '…';
-        elseif (strlen($desc) > 320) $desc = substr($desc, 0, 317) . '…';
+        if (strlen($desc) > 320 && preg_match('/^(.{317}).{4}/us', $desc, $excerpt)) {
+            $desc = $excerpt[1] . '…';
+        }
         return [
             'id' => (int) $row['id'], 'title' => $row['title'], 'reg' => $row['reg_number'],
             'date' => $row['production_date'], 'credit' => $row['credit_line'], 'desc' => $desc,
-            'display' => $display, 'thumb' => $thumb, 'ratio' => $ratio,
+            'display' => $display, 'card' => $this->mediaUrl('card', $file), 'thumb' => $thumb, 'ratio' => $ratio,
             'url' => SITE_URL . '/item/' . (int) $row['id'],
         ];
     }
 
-    /**
-     * Published exhibitions an item belongs to, resolved in a single query
-     * (branches for optional tables are only included when those tables exist).
-     * Request-cached: item detail pages call this once per view.
-     */
+    /** Apply the exact room selection rules without formatting the entire catalogue. */
     public function exhibitionsForItem(int $itemId): array
     {
-        static $cache = [];
-        if (isset($cache[$itemId])) return $cache[$itemId];
-        $cache[$itemId] = [];
+        $matches = [];
         try {
             $exhibitions = $this->pdo->query("SELECT * FROM museum_exhibitions WHERE is_published = 1 ORDER BY created_at DESC")
                 ->fetchAll(PDO::FETCH_ASSOC);
-            foreach ($exhibitions as $exhibition) {
-                foreach ($this->resolveItems($exhibition) as $item) {
-                    if ((int) $item['id'] === $itemId) {
-                        $cache[$itemId][] = $exhibition;
-                        break;
-                    }
+            foreach (array_chunk($exhibitions, 50) as $batch) {
+                $selected = $this->selectExhibitions($batch);
+                foreach ($batch as $ex) {
+                    if (in_array($itemId, array_column($selected[$ex['id']]['items'], 'id'), true)) $matches[] = $ex;
                 }
             }
         } catch (\PDOException $e) {
+            // An unavailable optional module must not break an item page.
         }
-        return $cache[$itemId];
+        return $matches;
     }
 
     // ── Frontend injection ───────────────────────────────────────────────────
@@ -493,12 +542,10 @@ class VirtualMuseumModule extends BaseModule
         if (!$theme || !$layout) return $this->jsonError('Choose a valid room theme and layout.');
         if ($published) {
             $sources = $this->getExhibitionSources((int) $ex['id'], $ex);
-            $includes = array_filter($this->getItemOverrides((int) $ex['id']), static fn(array $row): bool => $row['selection_state'] === 'include');
+            $overrides = $this->getExhibitionOverrides((int) $ex['id']);
+            $includes = array_filter($overrides, static fn(array $row): bool => $row['selection_state'] === 'include');
             if (!$sources && !$includes) return $this->jsonError('Add at least one source or hand-picked item before publishing.');
-            $preview = $ex;
-            $preview['theme'] = $theme;
-            $preview['layout'] = $layout;
-            if (!$this->resolveItems($preview)) return $this->jsonError('This exhibition has no visible items with images.');
+            if (!$this->selectExhibitions([$ex], [$ex['id'] => $sources], [$ex['id'] => $overrides])[$ex['id']]['items']) return $this->jsonError('This exhibition has no visible items with images.');
         }
         if ($this->ensureCenterpieceColumn()) {
             $stmt = $this->pdo->prepare('UPDATE museum_exhibitions SET theme = ?, layout = ?, centerpiece = ?, is_published = ? WHERE id = ?');
@@ -553,8 +600,6 @@ class VirtualMuseumModule extends BaseModule
         $query = trim($_REQUEST['q'] ?? '');
         $page = max(1, (int) ($_REQUEST['page'] ?? 1));
         $offset = ($page - 1) * 24;
-        $ord = $this->mediaOrderClause();
-        $imgSub = "(SELECT file_path FROM media WHERE item_id = i.id AND media_type = 'image' ORDER BY {$ord} LIMIT 1)";
         $params = [];
         $where = 'i.is_visible = 1';
         if ($query !== '') {
@@ -564,18 +609,19 @@ class VirtualMuseumModule extends BaseModule
         }
         try {
             $stmt = $this->pdo->prepare(
-                "SELECT i.id, i.title, i.reg_number, {$imgSub} AS img FROM items i
-                 WHERE {$where} HAVING img IS NOT NULL ORDER BY i.id DESC LIMIT 24 OFFSET {$offset}"
+                "SELECT i.id, i.title, i.reg_number, m.file_path AS img FROM items i " . $this->imageJoin() . "
+                 WHERE {$where} ORDER BY i.id DESC LIMIT 25 OFFSET {$offset}"
             );
             $stmt->execute($params);
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
             $items = [];
-            foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            foreach (array_slice($rows, 0, 24) as $row) {
                 $items[] = [
                     'id' => (int) $row['id'], 'title' => $row['title'], 'reg' => $row['reg_number'],
                     'thumb' => $this->mediaUrl('thumbnails', $row['img']),
                 ];
             }
-            return $this->jsonSuccess(['items' => $items, 'page' => $page, 'has_more' => count($items) === 24]);
+            return $this->jsonSuccess(['items' => $items, 'page' => $page, 'has_more' => count($rows) > 24]);
         } catch (\PDOException $e) {
             return $this->jsonError('Could not search items.');
         }
@@ -652,9 +698,7 @@ class VirtualMuseumModule extends BaseModule
     private function mediaUrl(string $variant, string $file): string
     {
         global $storage;
-        return isset($storage)
-            ? $storage->url($variant . '/' . $file)
-            : SITE_URL . '/uploads/' . $variant . '/' . rawurlencode($file);
+        return MediaProcessor::url($file, $variant, 'image', $storage ?? null);
     }
 
     /** Match the core site's primary-image preference when the column exists. */

@@ -21,13 +21,14 @@ NAME: str
 NOTES: Path
 RUNTIME_DIRS = ("admin", "assets", "bootstrap", "includes", "modules", "themes")
 ROOT_FILES = (
-    ".htaccess", ".env.example", "index.php", "ajax.php", "ajax_search.php",
+    ".htaccess", "index.php", "ajax.php", "ajax_search.php",
     "update.php", "update.sql", "composer.json", "composer.lock",
     "package.json", "package-lock.json",
     "docs/operations/collection-tools.md",
 )
 OPERATIONAL_SCRIPTS = (
-    "scripts/update.php", "scripts/run_auto_backup.php",
+    "scripts/.htaccess", "scripts/update.php", "scripts/run_auto_backup.php",
+    "scripts/migrate_image_variants.php",
     "scripts/rebuild_search_vocabulary.php",
     "scripts/wishlist_offers_update.sql", "scripts/collection_workbench_update.sql",
 )
@@ -37,6 +38,16 @@ EMPTY_DIRS = (
 )
 EXCLUDED_PARTS = {".git", ".github", ".codex", ".agents", ".aws", "node_modules", "__pycache__"}
 PRIVATE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".bak", ".backup", ".log", ".tmp", ".temp", ".zip"}
+
+
+def private_path(name: str) -> bool:
+    path = Path(name.lower())
+    if path.name.startswith(".env") or path.name in {"config.php", "php.ini", ".user.ini"}:
+        return True
+    # AWS ships service definitions under vendor/aws/aws-sdk-php/src/data/config/.
+    if "config" in path.parts[:-1] and not path.as_posix().startswith("vendor/aws/aws-sdk-php/src/data/config/"):
+        return True
+    return "uploads" in path.parts[:-1] and name != "uploads/.htaccess"
 
 
 def sha256(path: Path) -> str:
@@ -54,7 +65,7 @@ def source_allowed(path: Path) -> bool:
         return False
     if relative.as_posix().startswith("includes/cache/"):
         return False
-    if path.name.startswith(".env") and path.name != ".env.example":
+    if private_path(relative.as_posix()):
         return False
     return path.suffix.lower() not in PRIVATE_SUFFIXES
 
@@ -122,21 +133,16 @@ def assert_archive_member(name: str) -> None:
     parts = Path(name).parts
     if name.startswith(("/", "\\")) or ".." in parts or ":" in name:
         raise RuntimeError(f"Unsafe archive path: {name}")
-    if name == "config/config.php" or name.startswith("config/") and not name.endswith("/"):
-        raise RuntimeError(f"Configuration included: {name}")
+    if not name.endswith("/") and private_path(name):
+        raise RuntimeError(f"Configuration or uploaded data included: {name}")
     if set(parts) & EXCLUDED_PARTS:
         raise RuntimeError(f"Development/private path included: {name}")
-    if name.startswith("uploads/") and name != "uploads/.htaccess" and not name.endswith("/"):
-        raise RuntimeError(f"Uploaded user data included: {name}")
     if name.startswith("includes/cache/") and not name.endswith("/"):
         raise RuntimeError(f"Runtime cache included: {name}")
     if name.startswith("tmp/") and name != "tmp/.htaccess" and not name.endswith("/"):
         raise RuntimeError(f"Temporary file included: {name}")
     if name.startswith("scripts/") and name not in OPERATIONAL_SCRIPTS and not name.endswith("/"):
         raise RuntimeError(f"Development/test script included: {name}")
-    basename = Path(name).name
-    if basename.startswith(".env") and basename != ".env.example":
-        raise RuntimeError(f"Private environment file included: {name}")
     if Path(name).suffix.lower() in PRIVATE_SUFFIXES:
         raise RuntimeError(f"Private or temporary file included: {name}")
 
@@ -159,6 +165,9 @@ def finalize() -> None:
         if sha256(ROOT / name) != expected_hash or sha256(STAGE / name) != expected_hash:
             raise RuntimeError(f"Source changed during packaging: {name}")
     required = (
+        "update.php", "update.sql", "scripts/update.php", "scripts/.htaccess",
+        "includes/StorageMigration.php", "modules/postmark_atlas/PhilatelistPpc.php",
+        "modules/virtual_museum/assets/streaming.js",
         "themes/custom/search.php", "themes/custom/archive.css", "themes/custom/archive.js",
         "themes/custom/archive-search.js", "themes/custom/partials/archive_helpers.php",
         "themes/custom/assets/archive-hero.webp", "themes/common/dist/tailwind.css",

@@ -91,7 +91,7 @@ function buildFilterUrl(array $currentParams, string $key, $value): string {
 /** Serialize params cleanly — drops nulls/falses and expands arrays. */
 function buildQuery(array $p): string {
     $out = [];
-    if (!empty($p['q']))           $out[] = 'q=' . urlencode($p['q']);
+    if (isset($p['q']) && $p['q'] !== '') $out[] = 'q=' . urlencode($p['q']);
     if (!empty($p['category']))    $out[] = 'category=' . urlencode($p['category']);
     if (!empty($p['category_ids'])) {
         foreach (array_unique($p['category_ids']) as $id) {

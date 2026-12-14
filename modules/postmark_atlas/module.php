@@ -85,7 +85,7 @@ class PostmarkAtlasModule extends BaseModule {
             }
 
             // Respect is_locked — never overwrite manually-locked coordinates
-            $check = $pdo->prepare("SELECT is_locked FROM postmark_locations WHERE id = ?");
+            $check = $pdo->prepare("SELECT is_locked, pin_code, post_office, ppc_name, latitude, longitude FROM postmark_locations WHERE id = ?");
             $check->execute([$id]);
             $row = $check->fetch(PDO::FETCH_ASSOC);
 
@@ -98,11 +98,60 @@ class PostmarkAtlasModule extends BaseModule {
                 return true;
             }
 
-            $stmt = $pdo->prepare("UPDATE postmark_locations SET latitude = ?, longitude = ? WHERE id = ?");
-            if ($stmt->execute([$lat, $lng, $id])) {
-                echo json_encode(['success' => true, 'id' => $id, 'latitude' => $lat, 'longitude' => $lng]);
-            } else {
+            // Recheck the current record against the preview before applying a PIN match.
+            if (($_POST['provider'] ?? '') === 'philatelist') {
+                require_once __DIR__ . '/PhilatelistPpc.php';
+                try {
+                    $match = PhilatelistPpc::load()->lookup($row);
+                } catch (RuntimeException $e) {
+                    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+                    return true;
+                }
+                if (isset($match['error']) || $lat !== $match['lat'] || $lng !== $match['lng']) {
+                    echo json_encode(['success' => false, 'error' => $match['error'] ?? 'PIN match changed. Validate coordinates again.']);
+                    return true;
+                }
+            }
+
+            // A record can be locked or reassigned while a map request is in flight.
+            $stmt = $pdo->prepare("UPDATE postmark_locations SET latitude = ?, longitude = ?
+                WHERE id = ? AND COALESCE(is_locked, 0) = 0 AND pin_code = ?
+                AND post_office = ? AND COALESCE(ppc_name, '') = ?");
+            if (!$stmt->execute([$lat, $lng, $id, $row['pin_code'], $row['post_office'], $row['ppc_name'] ?? ''])) {
                 echo json_encode(['success' => false, 'error' => 'Database update failed.']);
+                return true;
+            }
+            if ($stmt->rowCount() === 0) {
+                // MySQL also reports zero affected rows for an unchanged coordinate pair.
+                $check->execute([$id]);
+                $current = $check->fetch(PDO::FETCH_ASSOC);
+                if ($current !== $row) {
+                    echo json_encode(['success' => false, 'error' => 'Location changed. Validate coordinates again.']);
+                    return true;
+                }
+            }
+            echo json_encode(['success' => true, 'id' => $id, 'latitude' => $lat, 'longitude' => $lng]);
+            return true;
+        });
+
+        // Preview coordinates for the current (possibly unsaved) Edit Location fields.
+        HookRegistry::addFilter('admin_ajax_postmark_atlas_lookup_pin', function($handled) {
+            if (!verifyCsrfToken($_POST['csrf_token'] ?? $_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
+                http_response_code(403);
+                echo json_encode(['success' => false, 'error' => 'Invalid CSRF token.']);
+                return true;
+            }
+
+            require_once __DIR__ . '/PhilatelistPpc.php';
+            if (!PhilatelistPpc::validPin($_POST['pin_code'] ?? null)) {
+                echo json_encode(['success' => false, 'error' => 'Enter a six-digit PIN code.']);
+                return true;
+            }
+            try {
+                $match = PhilatelistPpc::load()->lookup($_POST);
+                echo json_encode(['success' => !isset($match['error'])] + $match);
+            } catch (RuntimeException $e) {
+                echo json_encode(['success' => false, 'error' => $e->getMessage()]);
             }
             return true;
         });
@@ -124,20 +173,35 @@ class PostmarkAtlasModule extends BaseModule {
 
             if ($state === 'ALL' || strtolower($state) === 'all') {
                 $stmt = $pdo->query("
-                    SELECT id, pin_code, post_office, ppc_name, district, state, latitude, longitude, is_acquired
+                    SELECT id, pin_code, post_office, ppc_name, district, state, latitude, longitude, is_acquired, is_locked
                     FROM postmark_locations
                     ORDER BY state ASC, district ASC, post_office ASC
                 ");
                 $locs = $stmt->fetchAll(PDO::FETCH_ASSOC);
             } else {
                 $stmt = $pdo->prepare("
-                    SELECT id, pin_code, post_office, ppc_name, district, state, latitude, longitude, is_acquired
+                    SELECT id, pin_code, post_office, ppc_name, district, state, latitude, longitude, is_acquired, is_locked
                     FROM postmark_locations
                     WHERE state = ?
                     ORDER BY district ASC, post_office ASC
                 ");
                 $stmt->execute([$state]);
                 $locs = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            }
+
+            if ($locs && ($_POST['provider'] ?? '') === 'philatelist') {
+                require_once __DIR__ . '/PhilatelistPpc.php';
+                try {
+                    $map = PhilatelistPpc::load();
+                } catch (RuntimeException $e) {
+                    echo json_encode(['success' => false, 'error' => $e->getMessage()]);
+                    return true;
+                }
+                foreach ($locs as $index => $loc) {
+                    $locs[$index]['ppc_match'] = $loc['is_locked']
+                        ? ['error' => 'Location is locked for manual changes.']
+                        : $map->lookup($loc);
+                }
             }
 
             echo json_encode(['success' => true, 'locations' => $locs, 'count' => count($locs)]);

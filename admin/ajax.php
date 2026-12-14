@@ -205,20 +205,13 @@ switch ($action) {
             HookRegistry::doAction('before_bulk_delete', $ids);
         }
 
-        // 1. Fetch & Delete Media Files
-        $mStmt = $pdo->prepare("SELECT file_path, media_type FROM media WHERE item_id IN ({$placeholders})");
+        // Keep one copy of each physical file still referenced by a surviving item.
+        $mStmt = $pdo->prepare("SELECT DISTINCT file_path, media_type FROM media WHERE item_id IN ({$placeholders})");
         $mStmt->execute($ids);
-        foreach ($mStmt->fetchAll() as $file) {
-            if ($file['media_type'] === 'image') {
-                @unlink(__DIR__ . '/../uploads/originals/' . $file['file_path']);
-                @unlink(__DIR__ . '/../uploads/display/' . $file['file_path']);
-                @unlink(__DIR__ . '/../uploads/thumbnails/' . $file['file_path']);
-            } elseif ($file['media_type'] === 'pdf') {
-                @unlink(__DIR__ . '/../uploads/pdfs/' . $file['file_path']);
-            }
-        }
+        $mediaRows = $mStmt->fetchAll(PDO::FETCH_ASSOC);
         $pdo->prepare("DELETE FROM media WHERE item_id IN ({$placeholders})")->execute($ids);
-
+        $processor = new MediaProcessor($pdo, $storage ?? null);
+        $processor->deleteUnreferencedFiles($mediaRows);
 
         // 3. Delete Relationships
         $pdo->prepare("DELETE FROM item_category WHERE item_id IN ({$placeholders})")->execute($ids);

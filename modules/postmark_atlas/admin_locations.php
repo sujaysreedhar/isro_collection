@@ -480,7 +480,7 @@ $acquiredCount = $pdo->query("SELECT COUNT(*) FROM postmark_locations WHERE is_a
                         <!-- Edit & Delete -->
                         <td class="px-3 py-2 text-right whitespace-nowrap">
                             <button type="button" 
-                                onclick='openEditModal(<?= json_encode($loc) ?>)'
+                                onclick='openEditModal(<?= htmlspecialchars(json_encode($loc), ENT_QUOTES, 'UTF-8') ?>)'
                                 class="text-gray-300 hover:text-blue-500 transition-colors mr-2" title="Edit">
                                 <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" />
@@ -618,6 +618,15 @@ $acquiredCount = $pdo->query("SELECT COUNT(*) FROM postmark_locations WHERE is_a
                     <input type="text" name="state" id="edit-state"
                         class="mt-1 block w-full border border-gray-300 rounded-md shadow-sm py-2 px-3 focus:outline-none focus:ring-yellow-500 focus:border-yellow-500 sm:text-sm">
                 </div>
+                <div class="col-span-2">
+                    <button type="button" id="edit-lookup-pin"
+                        class="inline-flex items-center px-3 py-2 rounded-md text-sm font-medium bg-blue-50 text-blue-700 hover:bg-blue-100 disabled:opacity-50">
+                        Get coordinates by PIN
+                    </button>
+                    <a href="https://thephilatelist.in/ppc/" target="_blank" rel="noopener noreferrer"
+                        class="ml-2 text-xs text-gray-500 underline">The Philatelist PPC</a>
+                    <p id="edit-lookup-status" role="status" class="mt-1 text-xs text-gray-600"></p>
+                </div>
                 <div>
                     <label class="block text-sm font-medium text-gray-700">Latitude</label>
                     <input type="number" step="any" name="latitude" id="edit-lat" required
@@ -652,7 +661,65 @@ $acquiredCount = $pdo->query("SELECT COUNT(*) FROM postmark_locations WHERE is_a
 
 <script>
     // ── Edit Modal handling ───────────────────────────────────────────────────────
+    const editLocationFields = document.getElementById('edit-location-form').elements;
+    const lookupPin = document.getElementById('edit-lookup-pin');
+    const lookupStatus = document.getElementById('edit-lookup-status');
+    let lookupVersion = 0;
+    let beforeLookup = null;
+
+    function resetPinLookup() {
+        // Discard late responses and undo a preview if its identifying fields change.
+        lookupVersion++;
+        if (beforeLookup) {
+            editLocationFields.latitude.value = beforeLookup.lat;
+            editLocationFields.longitude.value = beforeLookup.lng;
+            beforeLookup = null;
+        }
+        lookupPin.disabled = editLocationFields.is_locked.checked;
+        lookupStatus.textContent = lookupPin.disabled ? 'Unlock this location to look up coordinates.' : '';
+    }
+
+    for (const key of ['pin_code', 'post_office', 'ppc_name', 'is_locked']) {
+        editLocationFields[key].addEventListener('input', resetPinLookup);
+    }
+    for (const key of ['latitude', 'longitude']) {
+        editLocationFields[key].addEventListener('input', () => {
+            beforeLookup = null;
+            resetPinLookup();
+        });
+    }
+
+    lookupPin.addEventListener('click', async () => {
+        const version = ++lookupVersion;
+        const fields = editLocationFields;
+        const body = new FormData();
+        body.append('action', 'postmark_atlas_lookup_pin');
+        for (const key of ['csrf_token', 'pin_code', 'post_office', 'ppc_name']) {
+            body.append(key, fields[key].value);
+        }
+        lookupPin.disabled = true;
+        lookupStatus.textContent = 'Looking up coordinates…';
+        try {
+            const response = await fetch('ajax.php', {method: 'POST', body});
+            const match = await response.json();
+            if (version !== lookupVersion) return;
+            if (!match.success || !Number.isFinite(match.lat) || !Number.isFinite(match.lng)) {
+                lookupStatus.textContent = match.error || 'No coordinates found for this PIN.';
+                return;
+            }
+            beforeLookup ??= {lat: fields.latitude.value, lng: fields.longitude.value};
+            fields.latitude.value = match.lat;
+            fields.longitude.value = match.lng;
+            lookupStatus.textContent = match.display_name + '. Review the coordinates, then click Update Location to save.';
+        } catch {
+            if (version === lookupVersion) lookupStatus.textContent = 'PIN lookup failed. Please try again.';
+        } finally {
+            if (version === lookupVersion) lookupPin.disabled = false;
+        }
+    });
+
     function openEditModal(loc) {
+        beforeLookup = null;
         document.getElementById('edit-id').value = loc.id;
         document.getElementById('edit-pin').value = loc.pin_code;
         document.getElementById('edit-po').value = loc.post_office;
@@ -663,6 +730,7 @@ $acquiredCount = $pdo->query("SELECT COUNT(*) FROM postmark_locations WHERE is_a
         document.getElementById('edit-lng').value = loc.longitude;
         document.getElementById('edit-acquired').checked = parseInt(loc.is_acquired) === 1;
         document.getElementById('edit-locked').checked = parseInt(loc.is_locked) === 1;
+        resetPinLookup();
         
         document.getElementById('edit-location-modal').classList.remove('hidden');
     }

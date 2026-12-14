@@ -7,9 +7,25 @@ scripts/artifacts/
 scripts/releases/
 
 # Private environment configuration is never included in source pushes.
+/config/
+config.php
+php.ini
+.user.ini
 .env
 .env.*
 !.env.example
+
+# Local application data, captured pages and database exports.
+/includes/cache/
+/scripts/eish.sql
+/scripts/item_detail.html
+/scripts/sitemap_output.xml
+*.log
+
+# Local account maintenance scripts contain installation-specific credentials.
+/scripts/add_user.php
+/scripts/create_admin.php
+/scripts/reset_admin.php
 
 # Ignore temporary files and directories
 tmp/*
@@ -19,7 +35,7 @@ tmp/*
 
 # Ignore uploaded files/directories
 uploads/*
-!uploads/.htaccess
+!/uploads/.htaccess
 
 # Ignore zip archives
 *.zip

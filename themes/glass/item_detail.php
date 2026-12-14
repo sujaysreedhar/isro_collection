@@ -1,6 +1,8 @@
 <?php
 // themes/glass/item_detail.php
 
+// The header reads these globals even when the router includes this page in a method.
+global $pageTitle, $additionalHead;
 $pageTitle = $item['title'] . ' - ' . SITE_TITLE;
 
 ob_start();
@@ -10,6 +12,14 @@ ob_start();
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <script type="application/ld+json">
 <?= $jsonLdJson ?>
+</script>
+<script>
+function useOriginalAfterPreviewError(image) {
+    image.onerror = null;
+    if (image.dataset.original && image.dataset.original !== image.src) {
+        image.src = image.dataset.original;
+    }
+}
 </script>
 <style>
 /* For smooth image transitions */
@@ -59,10 +69,13 @@ require_once ThemeManager::getHeader();
                                 $first = $allMedia[0];
                                 $imageAlt = htmlspecialchars($item['title'] . ' — Registration: ' . $item['reg_number']);
                                 if ($first['media_type'] === 'image' || $first['media_type'] === 'document') {
-                                    $mediaSrc = MediaProcessor::url($first['file_path'], 'original', 'image', $storage ?? null);
+                                    $originalSrc = MediaProcessor::url($first['file_path'], 'original', 'image', $storage ?? null);
+                                    $mediaSrc = $first['media_type'] === 'image' && MediaProcessor::itemImageBaseName($first['file_path']) !== null
+                                        ? MediaProcessor::url($first['file_path'], 'display', 'image', $storage ?? null)
+                                        : $originalSrc;
                                     echo '
                                     <figure id="main-media-figure" class="w-full">
-                                        <img id="main-media" src="'.htmlspecialchars($mediaSrc).'" alt="'.$imageAlt.'" class="w-full h-auto cursor-zoom-in" onclick="openFullscreen()">
+                                        <img id="main-media" src="'.htmlspecialchars($mediaSrc).'" data-original="'.htmlspecialchars($originalSrc).'" alt="'.$imageAlt.'" class="w-full h-auto cursor-zoom-in" onclick="openFullscreen()" onerror="useOriginalAfterPreviewError(this)">
                                         <figcaption class="sr-only">'.$imageAlt.'</figcaption>
                                     </figure>';
                                 } elseif ($first['media_type'] === 'youtube') {
@@ -106,16 +119,20 @@ require_once ThemeManager::getHeader();
                                     $isVid = true;
                                 }
                                 
-                                $fullSrc = '';
+                                $mediaSrc = '';
+                                $originalSrc = '';
                                 if ($m['media_type'] === 'image' || $m['media_type'] === 'document') {
-                                    $fullSrc = MediaProcessor::url($m['file_path'], 'original', 'image', $storage ?? null);
+                                    $originalSrc = MediaProcessor::url($m['file_path'], 'original', 'image', $storage ?? null);
+                                    $mediaSrc = $m['media_type'] === 'image' && MediaProcessor::itemImageBaseName($m['file_path']) !== null
+                                        ? MediaProcessor::url($m['file_path'], 'display', 'image', $storage ?? null)
+                                        : $originalSrc;
                                 } elseif ($m['media_type'] === 'youtube') {
-                                    $fullSrc = "https://www.youtube.com/embed/" . $ytId;
+                                    $mediaSrc = "https://www.youtube.com/embed/" . $ytId;
                                 } elseif ($m['media_type'] === 'video') {
-                                    $fullSrc = isset($storage) ? $storage->url('originals/' . $m['file_path']) : SITE_URL . '/uploads/originals/' . $m['file_path'];
+                                    $mediaSrc = isset($storage) ? $storage->url('originals/' . $m['file_path']) : SITE_URL . '/uploads/originals/' . $m['file_path'];
                                 }
                             ?>
-                            <button type="button" onclick="switchMedia('<?= htmlspecialchars($fullSrc) ?>', '<?= $m['media_type'] ?>', this)" 
+                            <button type="button" data-media-src="<?= htmlspecialchars($mediaSrc) ?>" data-original="<?= htmlspecialchars($originalSrc) ?>" data-media-type="<?= htmlspecialchars($m['media_type']) ?>" onclick="switchMedia(this.dataset.mediaSrc, this.dataset.mediaType, this)"
                                     class="thumb-btn flex-shrink-0 relative w-20 h-20 rounded-xl overflow-hidden border-2 <?= $index === 0 ? 'border-glass-500 ring-2 ring-glass-400/30 ring-offset-1 ring-offset-slate-900' : 'border-transparent hover:border-glass-400/50' ?> transition-all">
                                 <img src="<?= htmlspecialchars($thumbSrc) ?>" class="w-full h-full object-cover" alt="Thumbnail" loading="lazy">
                                 <?php if($isVid): ?>
@@ -203,7 +220,7 @@ require_once ThemeManager::getHeader();
                         <div class="col-span-1 border-b border-white/10 pb-2">
                             <dt class="text-slate-400 font-medium mb-1">Aquisition / Status</dt>
                             <dd class="text-white font-semibold flex items-center gap-2">
-                                <?php if ($item['is_acquired']): ?>
+                                <?php if (!empty($item['is_acquired'])): ?>
                                     <span class="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.6)]"></span> In Collection
                                 <?php else: ?>
                                     <span class="w-2 h-2 rounded-full bg-slate-500"></span> Not Acquired
@@ -270,7 +287,7 @@ require_once ThemeManager::getHeader();
         const mainMedia = document.getElementById('main-media');
         if(mainMedia.tagName !== 'IMG') return;
         
-        document.getElementById('fullscreen-img').src = mainMedia.src;
+        document.getElementById('fullscreen-img').src = mainMedia.dataset.original || mainMedia.src;
         document.getElementById('fullscreen-overlay').style.display = 'flex';
     }
 
@@ -296,9 +313,10 @@ require_once ThemeManager::getHeader();
             if (type === 'image' || type === 'document') {
                 container.innerHTML = `
                 <figure id="main-media-figure" class="w-full">
-                    <img id="main-media" src="${src}" alt="${itemAlt}" class="w-full h-auto cursor-zoom-in" onclick="openFullscreen()">
+                    <img id="main-media" src="${src}" alt="${itemAlt}" class="w-full h-auto cursor-zoom-in" onclick="openFullscreen()" onerror="useOriginalAfterPreviewError(this)">
                     <figcaption class="sr-only">${itemAlt}</figcaption>
                 </figure>`;
+                container.querySelector('#main-media').dataset.original = btnElement.dataset.original;
             } else if (type === 'youtube') {
                 container.innerHTML = `<div class="w-full relative" style="padding-top:56.25%"><iframe id="main-media" src="${src}" class="absolute inset-0 w-full h-full border-0" title="${itemAlt}" allowfullscreen></iframe></div>`;
             } else if (type === 'video') {

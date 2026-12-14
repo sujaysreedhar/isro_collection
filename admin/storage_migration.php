@@ -44,97 +44,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     $direction = $_POST['direction'] ?? ''; // 'local_to_s3' or 's3_to_local'
 
-    if ($direction === 'local_to_s3' && !$s3Configured) {
-        $error = "S3 must be fully configured to migrate to it.";
-    } elseif ($direction === 'local_to_s3') {
-        // Local -> S3
-        $stmt = $pdo->query("SELECT id, file_path, media_type FROM media WHERE media_type IN ('image', 'pdf')");
-        $count = 0;
-        while ($media = $stmt->fetch()) {
-            $f = $media['file_path'];
-            if (!$f) continue;
-            
-            if ($media['media_type'] === 'pdf') {
-                $localFilePath = $localBase . '/pdfs/' . $f;
-                if (file_exists($localFilePath)) {
-                    $s3Storage->put('pdfs/' . $f, $localFilePath, 'application/pdf');
-                    $count++;
-                    $log[] = "Migrated PDF: $f";
-                }
-            } else {
-                // Images: thumbs, display, and original
-                foreach (['thumbs', 'display'] as $dir) {
-                    $localFilePath = $localBase . '/' . $dir . '/' . $f;
-                    if (file_exists($localFilePath)) {
-                        $s3Storage->put($dir . '/' . $f, $localFilePath, 'image/webp');
-                        $count++;
-                    }
-                }
-                // Original image might be jpg, png, etc.
-                $base = pathinfo($f, PATHINFO_FILENAME);
-                foreach (['jpg','png','gif','webp'] as $ext) {
-                    $origPath = $localBase . '/original/' . $base . '.' . $ext;
-                    if (file_exists($origPath)) {
-                        $mime = 'image/jpeg';
-                        if ($ext === 'png') $mime = 'image/png';
-                        if ($ext === 'gif') $mime = 'image/gif';
-                        if ($ext === 'webp') $mime = 'image/webp';
-                        $s3Storage->put('original/' . $base . '.' . $ext, $origPath, $mime);
-                        $count++;
-                    }
-                }
-                $log[] = "Migrated Image Variants: $f";
+    if (!in_array($direction, ['local_to_s3', 's3_to_local'], true)) {
+        $error = 'Invalid storage migration direction.';
+    } elseif (!$s3Storage) {
+        $error = 'Configure S3 before starting a migration.';
+    } else {
+        $migration = new StorageMigration($localBase, $localStorage, $s3Storage);
+        $stmt = $pdo->query("SELECT DISTINCT file_path, media_type FROM media WHERE media_type IN ('image', 'pdf')");
+        $count = $failed = 0;
+        while ($media = $stmt->fetch(PDO::FETCH_ASSOC)) {
+            $filename = (string) $media['file_path'];
+            try {
+                ['copied' => $copied, 'complete' => $complete] = $migration->copyMedia($filename, $media['media_type'], $direction === 'local_to_s3');
+                $count += $copied;
+                $log[] = $complete ? "Copied $copied files for $filename" : "Incomplete copy for $filename ($copied files). Check the source files.";
+                if (!$complete) $failed++;
+            } catch (Throwable $e) {
+                $failed++;
+                $log[] = "Copy failed for $filename";
+                error_log('Storage migration failed for ' . $filename . ': ' . $e->getMessage());
             }
         }
-        $success = "Successfully migrated $count files from Local Storage to S3.";
-
-    } elseif ($direction === 's3_to_local' && !$s3Configured) {
-         $error = "S3 must be configured to migrate from it.";
-    } elseif ($direction === 's3_to_local') {
-        // S3 -> Local
-        $stmt = $pdo->query("SELECT id, file_path, media_type FROM media WHERE media_type IN ('image', 'pdf')");
-        $count = 0;
-        while ($media = $stmt->fetch()) {
-            $f = $media['file_path'];
-            if (!$f) continue;
-            
-            if ($media['media_type'] === 'pdf') {
-                if ($s3Storage->exists('pdfs/' . $f)) {
-                    // Download to temp file, then put to local
-                    $s3Url = $s3Storage->url('pdfs/' . $f);
-                    $tmp = tempnam(sys_get_temp_dir(), 's3dl_');
-                    file_put_contents($tmp, file_get_contents($s3Url));
-                    $localStorage->put('pdfs/' . $f, $tmp);
-                    @unlink($tmp);
-                    $count++;
-                    $log[] = "Migrated PDF: $f";
-                }
-            } else {
-                foreach (['thumbs', 'display'] as $dir) {
-                    if ($s3Storage->exists($dir . '/' . $f)) {
-                        $s3Url = $s3Storage->url($dir . '/' . $f);
-                        $tmp = tempnam(sys_get_temp_dir(), 's3dl_');
-                        file_put_contents($tmp, file_get_contents($s3Url));
-                        $localStorage->put($dir . '/' . $f, $tmp);
-                        @unlink($tmp);
-                        $count++;
-                    }
-                }
-                $base = pathinfo($f, PATHINFO_FILENAME);
-                foreach (['jpg','png','gif','webp'] as $ext) {
-                    if ($s3Storage->exists('original/' . $base . '.' . $ext)) {
-                        $s3Url = $s3Storage->url('original/' . $base . '.' . $ext);
-                        $tmp = tempnam(sys_get_temp_dir(), 's3dl_');
-                        file_put_contents($tmp, file_get_contents($s3Url));
-                        $localStorage->put('original/' . $base . '.' . $ext, $tmp);
-                        @unlink($tmp);
-                        $count++;
-                    }
-                }
-                $log[] = "Migrated Image Variants: $f";
-            }
-        }
-        $success = "Successfully migrated $count files from S3 to Local Storage.";
+        if ($failed) $error = "Copied $count files. Review $failed missing or failed media entries before switching storage.";
+        else $success = "Successfully copied $count files.";
     }
 }
 
@@ -203,7 +135,7 @@ echo renderAdminHeader('Storage Migration');
     <?php foreach ($log as $l): ?>
         <div class="mb-1">&gt; <?= htmlspecialchars($l) ?></div>
     <?php endforeach; ?>
-    <div class="text-green-400 mt-2">&gt; Done. Remember to change your Storage Driver in Settings if you want to switch backends.</div>
+    <?php if (!$error): ?><div class="text-green-400 mt-2">&gt; Verify your files before switching the Storage Driver in Settings.</div><?php endif; ?>
 </div>
 <?php endif; ?>
 

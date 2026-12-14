@@ -8,10 +8,10 @@ $exhibitions = [];
 try { $exhibitions = $pdo->query('SELECT * FROM museum_exhibitions WHERE is_published = 1 ORDER BY created_at DESC')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
 
 $cards = [];
+$summaries = $this->exhibitionSummaries($exhibitions);
 foreach ($exhibitions as $ex) {
-    $items = $this->resolveItems($ex);
     $layout_label = ['grand_hall'=>'Grand Hall','l_gallery'=>'L-Gallery','courtyard_loop'=>'Courtyard Loop'][$ex['layout'] ?? 'grand_hall'] ?? 'Grand Hall';
-    $cards[] = ['exhibition'=>$ex,'cover'=>$items[0]['display'] ?? null,'item_count'=>count($items),'layout_label'=>$layout_label];
+    $cards[] = ['exhibition'=>$ex,'layout_label'=>$layout_label] + $summaries[$ex['id']];
 }
 
 $pageTitle = 'Virtual Museum - ' . SITE_TITLE;
@@ -23,6 +23,7 @@ require_once ThemeManager::getHeader();
 .vm-lobby-card{background:linear-gradient(145deg,rgba(28,42,57,.9),rgba(12,20,29,.94));border:1px solid var(--line);box-shadow:0 24px 70px rgba(0,0,0,.3);transition:transform .25s ease,border-color .25s ease,box-shadow .25s ease}
 .vm-lobby-card:hover{transform:translateY(-5px);border-color:rgba(216,173,112,.58);box-shadow:0 30px 85px rgba(0,0,0,.48)}
 .vm-lobby a:focus-visible{outline:3px solid rgba(240,200,135,.72);outline-offset:4px}
+.vm-lobby :is(h1,h2,h3){color:var(--ink)}
 @media(prefers-reduced-motion:reduce){.vm-lobby-card{transition:none}.vm-lobby-card:hover{transform:none}}
 </style>
 

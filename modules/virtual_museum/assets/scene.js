@@ -21,14 +21,20 @@ export function addWallSegment(scene, wall, height, thickness, material) {
 }
 
 export function disposeScene(scene, renderer, extraTextures = []) {
-    extraTextures.filter(Boolean).forEach(texture => texture.dispose?.());
+    const textures = new Set(extraTextures.filter(Boolean));
+    const geometries = new Set();
+    const materials = new Set();
     scene.traverse(object => {
-        object.geometry?.dispose?.();
-        const materials = Array.isArray(object.material) ? object.material : [object.material];
-        materials.filter(Boolean).forEach(material => {
-            material.map?.dispose?.();
-            material.dispose?.();
-        });
+        if (object.geometry) geometries.add(object.geometry);
+        const list = Array.isArray(object.material) ? object.material : [object.material];
+        for (const material of list) {
+            if (!material) continue;
+            if (material.map) textures.add(material.map);
+            materials.add(material);
+        }
     });
+    for (const texture of textures) texture.dispose();
+    for (const material of materials) material.dispose();
+    for (const geometry of geometries) geometry.dispose();
     renderer?.dispose?.();
 }

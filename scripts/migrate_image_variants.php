@@ -27,7 +27,7 @@ foreach ($rows as $row) {
     $id = (int)$row['id'];
     $lastId = $id;
     $filename = basename((string)$row['file_path']);
-    if ($filename !== $row['file_path'] || preg_match('/^img_\d+_[a-f0-9]{16}_1200\.webp$/', $filename)) {
+    if ($filename !== $row['file_path'] || MediaProcessor::itemImageBaseName($filename) !== null) {
         $skipped++;
         continue;
     }

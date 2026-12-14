@@ -32,6 +32,7 @@ if ($is2d) {
     .museum-2d{--accent:#d8ad70;background:radial-gradient(circle at 80% 0,#26384a 0,#0e1720 35%,#080d13 78%);color:#edf3f7;min-height:75vh}
     .museum-2d-card{background:linear-gradient(145deg,rgba(28,42,57,.92),rgba(12,20,29,.96));border:1px solid rgba(160,184,205,.2)}
     .museum-2d a:focus-visible{outline:3px solid rgba(240,200,135,.7);outline-offset:3px}
+    .museum-2d :is(h1,h2){color:inherit}
     @media(prefers-reduced-motion:reduce){.museum-2d *{scroll-behavior:auto!important;transition:none!important}}
     </style>
     <main class="museum-2d -mt-px">
@@ -68,7 +69,7 @@ $assetDir = __DIR__ . '/assets';
 $config = [
     'slug'=>$ex['slug'], 'title'=>$ex['title'], 'theme'=>$theme, 'layout'=>$layout, 'centerpiece'=>$centerpiece,
     'dataUrl'=>SITE_URL . '/ajax.php?action=museum_data&slug=' . rawurlencode($ex['slug']),
-    'items'=>$previewId > 0 ? $items : null,
+    'items'=>$items,
     'lobbyUrl'=>SITE_URL . '/museum', 'view2dUrl'=>$baseRoomUrl . '?view=2d', 'assetUrl'=>$assetUrl,
 ];
 ?><!DOCTYPE html>
@@ -82,7 +83,7 @@ $config = [
 </head>
 <body class="museum-body" data-theme="<?= htmlspecialchars($theme) ?>" data-layout="<?= htmlspecialchars($layout) ?>">
     <a class="museum-skip" href="#museum-controls">Skip to controls</a>
-    <canvas id="museum-canvas" aria-label="Interactive 3D exhibition"></canvas>
+    <canvas id="museum-canvas" tabindex="-1" aria-label="Interactive 3D exhibition"></canvas>
 
     <div id="museum-loader" class="museum-loader" role="status" aria-live="polite">
         <div class="loader-inner"><svg class="loader-mark" viewBox="0 0 64 64" fill="none" stroke="currentColor"><path d="M8 54h48M12 54V24L32 12l20 12v30M22 54V39h20v15"/></svg><div class="loader-title"><?= htmlspecialchars($ex['title']) ?></div><div class="loader-bar"><div id="loader-bar-fill" class="loader-bar-fill"></div></div><div id="loader-status" class="loader-status">Preparing the gallery…</div></div>
@@ -109,6 +110,6 @@ $config = [
 
     <div id="webgl-fallback" class="museum-empty hidden"><div><h2>3D view is unavailable</h2><p>Your browser or device could not start the gallery renderer.</p><div class="fallback-actions"><button id="museum-retry" class="hud-btn" type="button">Retry 3D</button><a href="<?= htmlspecialchars($config['view2dUrl']) ?>" class="hud-btn">Browse in 2D</a><a href="<?= $config['lobbyUrl'] ?>" class="hud-btn">Museum lobby</a></div></div></div>
 
-    <script>window.MUSEUM_CONFIG=<?= json_encode($config, JSON_UNESCAPED_SLASHES|JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT) ?>;</script>
+    <script>window.MUSEUM_CONFIG=<?= json_encode($config, JSON_UNESCAPED_SLASHES|JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT|JSON_INVALID_UTF8_SUBSTITUTE) ?>;</script>
     <script type="module" src="<?= $assetUrl ?>/museum.js?v=<?= @filemtime($assetDir.'/museum.js') ?: 1 ?>"></script>
 </body></html>

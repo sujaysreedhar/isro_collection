@@ -4,7 +4,8 @@
 // from the page import map (self-hosted).
 import * as THREE from 'three';
 import { buildMuseumLayout } from './layouts.js';
-import { isInsideWalkable, resolveWalkMove } from './controls.js';
+import { resolveWalkMove } from './controls.js';
+import { createArtworkStream } from './streaming.js';
 import { addFloorRect, addWallSegment, disposeScene } from './scene.js';
 import { artworkDimensions } from './artwork.js';
 import { escapeMuseumHtml, setPanelVisibility, showFallbackUI } from './ui.js';
@@ -43,8 +44,6 @@ const EYE_H    = 1.6;    // camera / artwork centre height
 const WALL_T   = 0.15;   // cross-wall thickness
 const ART_DEPTH = 0.09;
 const MAX_H = 2.3, MAX_W = 3.2, DEFAULT_RATIO = 1.4;
-const LOAD_RADIUS = 15;   // load full-res art within this distance
-const UNLOAD_RADIUS = 24; // free full-res art beyond this distance
 const LIGHT_POOL = 8;     // constant number of live point lights
 const WALK_SPEED = 3.2;   // metres per second
 const RUN_SPEED  = 5.4;   // metres per second while Shift is held
@@ -104,6 +103,13 @@ const spinners  = [];   // centerpiece meshes given a slow idle rotation
 let layoutDef = null;
 let TOTAL_L = 8;        // spine length, set from the layout bounds
 let placeholderTex = null;
+let stream;
+let needsRender = true;
+let lastX = Infinity, lastZ = Infinity;
+const progress = document.getElementById('museum-progress');
+const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+const frameMaterial = new THREE.MeshStandardMaterial({ color: theme.frame, roughness: .52, metalness: .25 });
+const plaqueGeometry = new THREE.PlaneGeometry(.7, .7 * 160 / 512);
 
 // ── Control state ────────────────────────────────────────────────────────────
 let yaw = Math.PI, pitch = 0;          // start facing +Z (into the hall)
@@ -117,7 +123,7 @@ const velocity = new THREE.Vector3();  // smoothed walk velocity (m/s)
 async function init() {
     if (!renderer) return;
     let items = Array.isArray(CFG.items) ? CFG.items : [];
-    if (!items.length) {
+    if (!Array.isArray(CFG.items)) {
         try {
             const res = await fetch(CFG.dataUrl, { credentials: 'same-origin' });
             const data = await res.json();
@@ -146,11 +152,16 @@ async function init() {
     items.forEach((item, index) => buildArtwork(item, index, layoutDef.slots[index]));
     barFill.style.width = '100%';
 
-    updateLights(true);
+    stream = createArtworkStream(records, (url, done) => {
+        loader.load(url, done, undefined, () => done(null));
+    }, applyTexture, isTouch ? 2 : 4);
     bindControls();
     window.addEventListener('resize', onResize);
-    window.addEventListener('beforeunload', disposeMuseum);
-    animate();
+    window.addEventListener('pagehide', event => {
+        if (!event.persisted) disposeMuseum();
+    });
+    window.addEventListener('blur', stopMovement);
+    requestAnimationFrame(animate);
 
     // Placeholders are up instantly; full-res streams in by proximity.
     reveal();
@@ -167,8 +178,6 @@ function buildShell() {
     scene.fog = new THREE.Fog(theme.fog, theme.fogNear || 16, Math.min(TOTAL_L * 1.55, 145));
 
     layoutDef.floorRects.forEach(rect => {
-        const width = rect.x1 - rect.x0, length = rect.z1 - rect.z0;
-        const cx = (rect.x0 + rect.x1) / 2, cz = (rect.z0 + rect.z1) / 2;
         addFloorRect(scene, rect, 0, floorMat, false);
         addFloorRect(scene, rect, WALL_H, ceilingMat, true);
     });
@@ -182,11 +191,10 @@ function buildShell() {
     });
 
     layoutDef.walkRects.forEach(rect => walkRects.push(rect));
+    const fixtureGeometry = new THREE.CircleGeometry(.58, 20);
+    const fixtureMaterial = new THREE.MeshBasicMaterial({ color: theme.fixture, toneMapped: false });
     layoutDef.fixtures.forEach(point => {
-        const fixture = new THREE.Mesh(
-            new THREE.CircleGeometry(.58, 20),
-            new THREE.MeshBasicMaterial({ color: theme.fixture, toneMapped: false })
-        );
+        const fixture = new THREE.Mesh(fixtureGeometry, fixtureMaterial);
         fixture.rotation.x = Math.PI / 2; fixture.position.set(point.x, WALL_H - .025, point.z); scene.add(fixture);
         fixturePoints.push(point);
     });
@@ -246,7 +254,7 @@ function buildLighting() {
     scene.add(wash2, wash2.target);
 
     // Constant-size pool of point lights → no shader recompiles, bounded cost
-    for (let i = 0; i < LIGHT_POOL; i++) {
+    for (let i = 0; i < Math.min(LIGHT_POOL, fixturePoints.length); i++) {
         const lamp = new THREE.PointLight(theme.lamp, theme.fixtureInt, 24, 2);
         lamp.position.set(0, WALL_H - 0.5, 0);
         scene.add(lamp);
@@ -255,15 +263,11 @@ function buildLighting() {
 }
 
 /** Attach the pooled lights to the fixtures nearest the camera. */
-let lightTick = 0;
-function updateLights(force) {
-    if (!force && (++lightTick % 20) !== 0) return;
+function updateLights() {
     if (!fixturePoints.length) return;
-    const cx = camera.position.x, cz = camera.position.z;
-    const nearest = fixturePoints
-        .map((point) => ({ ...point, d: Math.hypot(point.x - cx, point.z - cz) }))
-        .sort((a, b) => a.d - b.d)
-        .slice(0, LIGHT_POOL);
+    const { x, z } = camera.position;
+    const distance = point => (point.x - x) ** 2 + (point.z - z) ** 2;
+    const nearest = fixturePoints.slice().sort((a, b) => distance(a) - distance(b));
     poolLights.forEach((lamp, i) => {
         if (nearest[i]) {
             lamp.visible = true;
@@ -314,7 +318,7 @@ function buildArtwork(item, index, slot) {
 
     const frame = new THREE.Mesh(
         new THREE.BoxGeometry(dims.w + .2, dims.h + .2, ART_DEPTH),
-        new THREE.MeshStandardMaterial({ color: theme.frame, roughness: .52, metalness: .25 })
+        frameMaterial
     );
     holder.add(frame);
     const art = new THREE.Mesh(new THREE.PlaneGeometry(dims.w, dims.h), new THREE.MeshBasicMaterial({ map: placeholderTex, toneMapped: false }));
@@ -322,7 +326,7 @@ function buildArtwork(item, index, slot) {
     const plaque = makePlaque(item); plaque.position.set(0, -(dims.h / 2) - .42, ART_DEPTH / 2 + .02); holder.add(plaque);
     for (const mesh of [art, frame, plaque]) { mesh.userData.item = item; artMeshes.push(mesh); }
     scene.add(holder);
-    records.push({ item, x: slot.x, z: slot.z, zone: slot.zone, holder, art, frame, plaque, ratio, tex: null, loaded: false, loading: false });
+    records.push({ item, x: slot.x, z: slot.z, zone: slot.zone, art, frame, plaque, ratio, tex: null });
 }
 
 function artworkDims(ratio) {
@@ -330,47 +334,18 @@ function artworkDims(ratio) {
 }
 
 // ── Proximity texture streaming ──────────────────────────────────────────────
-let streamTick = 0;
-function updateStreaming() {
-    if ((++streamTick % 8) !== 0) return;
-    const cx = camera.position.x, cz = camera.position.z;
-    for (const rec of records) {
-        const d = Math.hypot(rec.x - cx, rec.z - cz);
-        if (d < LOAD_RADIUS && !rec.loaded && !rec.loading) loadFull(rec);
-        else if (d > UNLOAD_RADIUS && rec.loaded) unloadFull(rec);
+function applyTexture(rec, texture) {
+    if (texture) {
+        texture.colorSpace = THREE.SRGBColorSpace;
+        if (!rec.ratio && texture.image?.height) {
+            rec.ratio = texture.image.width / texture.image.height;
+            resizeArtwork(rec, rec.ratio);
+        }
     }
-}
-
-function loadFull(rec) {
-    const url = rec.item.display || rec.item.thumb;
-    if (!url) return;
-    rec.loading = true;
-    loader.load(
-        url,
-        (tex) => {
-            tex.colorSpace = THREE.SRGBColorSpace;
-            if (!rec.ratio && tex.image && tex.image.height) {
-                resizeArtwork(rec, tex.image.width / tex.image.height);
-                rec.ratio = tex.image.width / tex.image.height;
-            }
-            rec.art.material.map = tex;
-            rec.art.material.needsUpdate = true;
-            rec.tex = tex;
-            rec.loaded = true;
-            rec.loading = false;
-        },
-        undefined,
-        () => { rec.loading = false; }
-    );
-}
-
-function unloadFull(rec) {
-    if (!rec.tex) return;
-    rec.art.material.map = placeholderTex;
-    rec.art.material.needsUpdate = true;
-    rec.tex.dispose();
-    rec.tex = null;
-    rec.loaded = false;
+    rec.tex?.dispose();
+    rec.art.material.map = texture || placeholderTex;
+    rec.tex = texture;
+    needsRender = true;
 }
 
 function resizeArtwork(rec, ratio) {
@@ -386,7 +361,7 @@ function makePlaceholderTexture() {
     const c = document.createElement('canvas');
     c.width = 32; c.height = 24;
     const g = c.getContext('2d');
-    g.fillStyle = '#00000018';
+    g.fillStyle = theme.bannerText;
     g.fillRect(0, 0, 32, 24);
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -416,9 +391,8 @@ function makePlaque(item) {
 
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
-    const pw = 0.7, ph = pw * (ch / cw);
     return new THREE.Mesh(
-        new THREE.PlaneGeometry(pw, ph),
+        plaqueGeometry,
         new THREE.MeshBasicMaterial({ map: tex, transparent: true, toneMapped: false })
     );
 }
@@ -460,24 +434,42 @@ function reveal() {
 
 // ── Controls ─────────────────────────────────────────────────────────────────
 function bindControls() {
+    let dragMode = false, dragged = false;
+    function enableDrag() {
+        dragMode = true;
+        const hint = document.querySelector('.hint-desktop');
+        if (hint) hint.textContent = 'Drag to look · W A S D to walk · click artwork to inspect';
+    }
+    async function lockPointer() {
+        if (!canvas.requestPointerLock) return enableDrag();
+        try { await canvas.requestPointerLock(); }
+        catch { enableDrag(); }
+    }
     document.getElementById('museum-start')?.addEventListener('click', () => {
         document.getElementById('museum-welcome')?.classList.add('hidden');
         canvas.focus();
-        if (!isTouch) canvas.requestPointerLock?.();
+        if (!isTouch) lockPointer();
     });
     document.getElementById('museum-reset')?.addEventListener('click', resetPosition);
     if (!isTouch) {
-        canvas.addEventListener('click', () => {
+        document.addEventListener('pointerlockerror', enableDrag);
+        canvas.addEventListener('mousedown', () => { dragged = false; });
+        canvas.addEventListener('click', (event) => {
             if (panelOpen) return;
             if (isLocked) inspectAtNDC(0, 0);
-            else canvas.requestPointerLock();
+            else if (!dragMode) lockPointer();
+            else if (!dragged) inspectAtClient(event.clientX, event.clientY);
         });
         document.addEventListener('pointerlockchange', () => {
             isLocked = (document.pointerLockElement === canvas);
             crosshair.classList.toggle('active', isLocked);
+            needsRender = true;
         });
         document.addEventListener('mousemove', (e) => {
-            if (!isLocked) return;
+            if (!isLocked) {
+                if (!dragMode || panelOpen || e.target !== canvas || !(e.buttons & 1)) return;
+                dragged = true;
+            }
             yaw   -= e.movementX * 0.0024;
             pitch -= e.movementY * 0.0024;
             clampPitch();
@@ -569,6 +561,7 @@ function openPanel(item) {
 
     setPanelVisibility(panelEl, true);
     panelOpen = true;
+    stopMovement();
     if (document.pointerLockElement) document.exitPointerLock();
     document.getElementById('panel-close').focus();
 }
@@ -576,6 +569,7 @@ function openPanel(item) {
 function closePanel() {
     setPanelVisibility(panelEl, false);
     panelOpen = false;
+    needsRender = true;
     canvas.focus();
 }
 
@@ -584,12 +578,17 @@ function escapeHtml(s) {
 }
 
 // ── Collision ────────────────────────────────────────────────────────────────
-function insideAny(x, z) {
-    return isInsideWalkable(x, z, walkRects);
+function stopMovement() {
+    for (const key in move) move[key] = false;
+    velocity.set(0, 0, 0);
+    running = false;
 }
 
 function resetPosition() {
     if (!layoutDef) return;
+    stopMovement();
+    lastX = Infinity;
+    needsRender = true;
     camera.position.set(layoutDef.spawn.x, EYE_H, layoutDef.spawn.z);
     yaw = layoutDef.spawn.yaw;
     pitch = 0;
@@ -600,20 +599,28 @@ function showWebglFallback() {
 }
 
 function disposeMuseum() {
-    disposeScene(scene, renderer, [placeholderTex, ...records.map(rec => rec.tex)]);
+    cancelAnimationFrame(animationFrame);
+    stream?.dispose();
+    disposeScene(scene, renderer, [placeholderTex]);
 }
 
 // ── Loop ─────────────────────────────────────────────────────────────────────
-const clock = new THREE.Clock();
 const fwd = new THREE.Vector3();
 const rgt = new THREE.Vector3();
 const dir = new THREE.Vector3();
-let progressTick = 0;
+const center = new THREE.Vector2();
+let animationFrame, lastFrame = 0;
 
-function animate() {
-    requestAnimationFrame(animate);
-    const dt = Math.min(clock.getDelta(), 0.1);
-
+function animate(now) {
+    animationFrame = requestAnimationFrame(animate);
+    if (document.hidden || (panelOpen && !needsRender)) return;
+    const moving = move.forward || move.back || move.left || move.right || velocity.lengthSq() > 1e-6;
+    const looking = camera.rotation.x !== pitch || camera.rotation.y !== yaw;
+    const spin = spinners.length && !reducedMotion.matches && !panelOpen;
+    // Keep input responsive, but avoid drawing an unchanged scene or spinning at full refresh.
+    if (!moving && !looking && !needsRender && (!spin || now - lastFrame < 1000 / 30)) return;
+    const dt = Math.min((now - lastFrame) / 1000, .1);
+    lastFrame = now;
     camera.rotation.set(pitch, yaw, 0);
 
     fwd.set(-Math.sin(yaw), 0, -Math.cos(yaw));
@@ -642,30 +649,31 @@ function animate() {
     }
     camera.position.y = EYE_H;
 
-    for (const mesh of spinners) mesh.rotation.y += dt * 0.25;
+    if (spin) for (const mesh of spinners) mesh.rotation.y += dt * 0.25;
 
-    updateStreaming();
-    updateLights(false);
-
-    if ((++progressTick % 30) === 0 && records.length) {
-        const nearest = records.reduce((best, rec) => {
-            const distance = Math.hypot(rec.x - camera.position.x, rec.z - camera.position.z);
-            return !best || distance < best.distance ? { rec, distance } : best;
-        }, null);
-        const progress = document.getElementById('museum-progress');
-        if (progress && nearest) progress.textContent = `${nearest.rec.zone || 'Gallery'} · ${records.length} objects`;
-    }
-
-    if (isLocked && crosshair.classList.contains('active')) {
-        raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
-        const hot = raycaster.intersectObjects(artMeshes, false).length > 0;
-        crosshair.classList.toggle('hot', hot);
+    const { x, z } = camera.position;
+    if ((x - lastX) ** 2 + (z - lastZ) ** 2 >= .25 ** 2) {
+        lastX = x;
+        lastZ = z;
+        const nearest = stream.update(x, z);
+        updateLights();
+        if (progress && nearest) {
+            const label = `${nearest.zone || 'Gallery'} · ${records.length} objects`;
+            if (progress.textContent !== label) progress.textContent = label;
+        }
     }
 
     renderer.render(scene, camera);
+    if (isLocked && (moving || looking || needsRender)) {
+        raycaster.setFromCamera(center, camera);
+        const hot = raycaster.intersectObjects(artMeshes, false).length > 0;
+        crosshair.classList.toggle('hot', hot);
+    }
+    needsRender = false;
 }
 
 function onResize() {
+    needsRender = true;
     camera.aspect = window.innerWidth / window.innerHeight;
     camera.updateProjectionMatrix();
     renderer.setSize(window.innerWidth, window.innerHeight);

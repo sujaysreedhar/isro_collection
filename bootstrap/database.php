@@ -43,6 +43,10 @@ $options = [
 try {
     $pdo = new SafePDO($dsn, $user, $pass, $options);
 } catch (\PDOException $e) {
+    if (defined('COLLECTION_DB_UPDATE') && PHP_SAPI === 'cli') {
+        fwrite(STDERR, "Database connection failed. Check the installation's database configuration.\n");
+        exit(1);
+    }
     require_once __DIR__ . '/../includes/PublicError.php';
     $publicError = PublicError::payload($e);
     $isAjax = (!empty($_SERVER['HTTP_X_REQUESTED_WITH']) && strtolower($_SERVER['HTTP_X_REQUESTED_WITH']) == 'xmlhttprequest') || 

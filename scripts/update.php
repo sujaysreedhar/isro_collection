@@ -10,23 +10,47 @@
  *     php scripts/update.php             (Runs migrations from update.sql then verifies)
  *     php scripts/update.php --verify    (Verification only, no execution)
  *   Browser:
- *     http://localhost/collection/scripts/update.php
- *     http://localhost/collection/update.php
+ *     Open /update.php as an administrator. Only the confirmed POST runs migrations.
  */
 
 declare(strict_types=1);
 
-// Locate configuration
-$configFile = __DIR__ . '/../config/config.php';
-if (!file_exists($configFile)) {
-    die("Configuration file not found at: {$configFile}\n");
+define('COLLECTION_DB_UPDATE', true);
+$isCli = PHP_SAPI === 'cli';
+$action = 'verify';
+if ($isCli) {
+    if ($argc > 2 || ($argc === 2 && !in_array($argv[1], ['--verify', '--verify-only', '-v'], true))) {
+        fwrite(STDERR, "Usage: php update.php [--verify]\n");
+        exit(2);
+    }
+    $action = $argc === 1 ? 'run' : 'verify';
 }
-require_once $configFile;
+
+$configFile = __DIR__ . '/../config/config.php';
+if (!is_file($configFile)) {
+    if ($isCli) {
+        fwrite(STDERR, "Missing installation configuration: config/config.php\n");
+    } else {
+        http_response_code(503);
+        echo 'Installation configuration is unavailable.';
+    }
+    exit(1);
+}
 
 /** @var PDO $pdo */
-global $pdo;
-
-$isCli = (PHP_SAPI === 'cli');
+if ($isCli) {
+    require_once $configFile;
+} else {
+    require_once __DIR__ . '/../admin/auth.php';
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'run') {
+        $token = $_POST['csrf_token'] ?? null;
+        if (!is_string($token) || !verifyCsrfToken($token)) {
+            http_response_code(403);
+            exit('Invalid request token.');
+        }
+        $action = 'run';
+    }
+}
 
 /**
  * Parses SQL text into individual executable statements,
@@ -81,9 +105,30 @@ function parseSqlStatements(string $sql): array {
 }
 
 /**
+ * Atlas and Museum base tables are created on module activation. Skip their
+ * upgrades only when the whole module is absent. Partial installs must fail.
+ */
+function absentUpdateModules(PDO $pdo): array {
+    $tables = $pdo->query('SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()')
+        ->fetchAll(PDO::FETCH_COLUMN);
+    $active = $pdo->query("SELECT setting_value FROM settings WHERE setting_key = 'active_modules'")->fetchColumn();
+    $enabled = json_decode((string)$active, true);
+    $absent = [];
+    foreach ([
+        'virtual_museum' => ['museum_exhibitions', 'museum_exhibition_items', 'museum_exhibition_sources'],
+        'postmark_atlas' => ['postmark_locations'],
+    ] as $module => $names) {
+        if (!array_intersect($names, $tables) && !in_array($module, is_array($enabled) ? $enabled : [], true)) {
+            $absent = array_merge($absent, $names);
+        }
+    }
+    return $absent;
+}
+
+/**
  * Runs SQL statements found in update.sql.
  */
-function runDatabaseUpdates(PDO $pdo, string $updateSqlPath): array {
+function runDatabaseUpdates(PDO $pdo, string $updateSqlPath, array $absent): array {
     if (!file_exists($updateSqlPath)) {
         return [
             'success' => false,
@@ -95,8 +140,8 @@ function runDatabaseUpdates(PDO $pdo, string $updateSqlPath): array {
     $rawSql = file_get_contents($updateSqlPath);
     if ($rawSql === false || trim($rawSql) === '') {
         return [
-            'success' => true,
-            'message' => "update.sql is empty. No statements to run.",
+            'success' => false,
+            'message' => "update.sql is empty or unreadable.",
             'results' => []
         ];
     }
@@ -106,13 +151,19 @@ function runDatabaseUpdates(PDO $pdo, string $updateSqlPath): array {
     $allSuccessful = true;
 
     foreach ($statements as $index => $sql) {
+        if (preg_match('/^(?:ALTER TABLE|CREATE TABLE IF NOT EXISTS|INSERT IGNORE INTO)\s+`?(\w+)/i', $sql, $match)
+            && in_array($match[1], $absent, true)) {
+            continue;
+        }
         $summary = preg_replace('/\s+/', ' ', trim($sql));
         if (strlen($summary) > 80) {
             $summary = substr($summary, 0, 77) . '...';
         }
 
         try {
-            $pdo->exec($sql);
+            if ($pdo->exec($sql) === false) {
+                throw new RuntimeException($pdo->errorInfo()[2] ?? 'SQL execution failed.');
+            }
             $results[] = [
                 'index' => $index + 1,
                 'sql' => $sql,
@@ -140,156 +191,87 @@ function runDatabaseUpdates(PDO $pdo, string $updateSqlPath): array {
 }
 
 /**
- * Verifies key database schema requirements and functional health.
+ * Check each table touched by the cumulative SQL. Reading metadata avoids
+ * creating (or deleting) rate-limit records on the installation under test.
  */
-function verifyDatabaseSchema(PDO $pdo): array {
-    $checks = [];
-
-    // 1. Table: request_rate_limits
-    try {
-        $stmt = $pdo->query("SHOW TABLES LIKE 'request_rate_limits'");
-        $exists = (bool)$stmt->fetchColumn();
-        $checks[] = [
-            'name' => "Table 'request_rate_limits'",
-            'status' => $exists ? 'PASS' : 'FAIL',
-            'detail' => $exists ? 'Table exists in database.' : 'Table is missing. Run updates to create.'
-        ];
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "Table 'request_rate_limits'",
-            'status' => 'FAIL',
-            'detail' => 'Check failed: ' . $e->getMessage()
-        ];
-    }
-
-    // 2. Setting: auto_backup_last_failure_at
-    try {
-        $stmt = $pdo->prepare("SELECT setting_value FROM settings WHERE setting_key = ?");
-        $stmt->execute(['auto_backup_last_failure_at']);
-        $val = $stmt->fetchColumn();
-        $exists = ($val !== false);
-        $checks[] = [
-            'name' => "Setting 'auto_backup_last_failure_at'",
-            'status' => $exists ? 'PASS' : 'FAIL',
-            'detail' => $exists ? "Setting exists (value: '{$val}')." : 'Setting key missing from settings table.'
-        ];
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "Setting 'auto_backup_last_failure_at'",
-            'status' => 'FAIL',
-            'detail' => 'Check failed: ' . $e->getMessage()
-        ];
-    }
-
-    // 3. Table: museum_exhibition_sources
-    try {
-        $stmt = $pdo->query("SHOW TABLES LIKE 'museum_exhibition_sources'");
-        $exists = (bool)$stmt->fetchColumn();
-        $checks[] = [
-            'name' => "Table 'museum_exhibition_sources'",
-            'status' => $exists ? 'PASS' : 'FAIL',
-            'detail' => $exists ? 'Table exists.' : 'Table missing.'
-        ];
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "Table 'museum_exhibition_sources'",
-            'status' => 'FAIL',
-            'detail' => 'Check failed: ' . $e->getMessage()
-        ];
-    }
-
-    // 4. Column: museum_exhibitions.layout
-    try {
-        $stmt = $pdo->query("SHOW COLUMNS FROM museum_exhibitions LIKE 'layout'");
-        $exists = (bool)$stmt->fetchColumn();
-        $checks[] = [
-            'name' => "Column 'museum_exhibitions.layout'",
-            'status' => $exists ? 'PASS' : 'FAIL',
-            'detail' => $exists ? 'Column exists.' : 'Column missing.'
-        ];
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "Column 'museum_exhibitions.layout'",
-            'status' => 'FAIL',
-            'detail' => 'Check failed: ' . $e->getMessage()
-        ];
-    }
-
-    // 5. Column: museum_exhibition_items.selection_state
-    try {
-        $stmt = $pdo->query("SHOW COLUMNS FROM museum_exhibition_items LIKE 'selection_state'");
-        $exists = (bool)$stmt->fetchColumn();
-        $checks[] = [
-            'name' => "Column 'museum_exhibition_items.selection_state'",
-            'status' => $exists ? 'PASS' : 'FAIL',
-            'detail' => $exists ? 'Column exists.' : 'Column missing.'
-        ];
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "Column 'museum_exhibition_items.selection_state'",
-            'status' => 'FAIL',
-            'detail' => 'Check failed: ' . $e->getMessage()
-        ];
-    }
-
-    // 6. Functional test: RateLimiter::consume
-    try {
-        if (class_exists('RateLimiter')) {
-            $consumeResult = RateLimiter::consume($pdo, 'test_update_health', 'health_check_key', 10, 60);
-            $pdo->prepare("DELETE FROM request_rate_limits WHERE scope = 'test_update_health'")->execute();
-            $checks[] = [
-                'name' => "RateLimiter::consume() Execution",
-                'status' => ($consumeResult['allowed'] ?? false) ? 'PASS' : 'FAIL',
-                'detail' => 'Successfully consumed rate limit counter and cleaned up test record.'
-            ];
-        } else {
-            $checks[] = [
-                'name' => "RateLimiter Class",
-                'status' => 'FAIL',
-                'detail' => 'RateLimiter class not loaded in runtime.'
-            ];
-        }
-    } catch (Throwable $e) {
-        $checks[] = [
-            'name' => "RateLimiter::consume() Execution",
-            'status' => 'FAIL',
-            'detail' => 'Exception during execution: ' . $e->getMessage()
-        ];
-    }
-
-    $allPassed = true;
-    foreach ($checks as $c) {
-        if ($c['status'] !== 'PASS') {
-            $allPassed = false;
-            break;
-        }
-    }
-
-    return [
-        'all_passed' => $allPassed,
-        'checks' => $checks
+function verifyDatabaseSchema(PDO $pdo, array $absent): array {
+    $required = [
+        'request_rate_limits' => 'scope key_hash window_start attempts expires_at',
+        'museum_exhibitions' => 'id source_type source_id layout centerpiece',
+        'museum_exhibition_sources' => 'id exhibition_id source_type source_id sort_order',
+        'museum_exhibition_items' => 'exhibition_id item_id selection_state sort_order',
+        'postmark_locations' => 'ppc_name linked_item_id is_locked',
+        'module_wishlist_items' => 'id theme_id name description image_url status priority item_type catalogue_ref target_price target_currency collection_item_id created_at',
+        'module_wishlist_stores' => 'id wishlist_item_id store_name store_url price notes amount currency shipping availability last_checked archived created_at',
+        'module_wishlist_price_history' => 'id store_id amount currency shipping availability checked_on recorded_at',
+        'module_storage' => 'item_id album page_number box_id location_notes',
+        'module_valuations' => 'item_id purchase_price current_value currency purchase_date',
+        'collection_private_details' => 'item_id sleeve shelf private_notes',
+        'collection_checklists' => 'id name dimension group_value created_at',
+        'collection_checklist_entries' => 'id checklist_id label catalogue_reference item_id',
     ];
-}
-
-// Determine action
-$updateSqlPath = __DIR__ . '/../update.sql';
-$action = 'run'; // default
-
-if ($isCli) {
-    global $argv;
-    if (isset($argv[1]) && in_array($argv[1], ['--verify', '--verify-only', '-v'], true)) {
-        $action = 'verify';
+    $columns = [];
+    $metadata = $pdo->query('SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH
+        FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE()');
+    foreach ($metadata->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        $columns[$row['TABLE_NAME']][$row['COLUMN_NAME']] = $row;
     }
-} else {
-    $action = $_GET['action'] ?? $_POST['action'] ?? 'run';
+    $checks = [];
+    foreach ($required as $table => $names) {
+        if (in_array($table, $absent, true)) {
+            $checks[] = ['name' => $table, 'status' => 'SKIP', 'detail' => 'Optional module is not installed.'];
+            continue;
+        }
+        $fields = $columns[$table] ?? [];
+        $missing = array_diff(explode(' ', $names), array_keys($fields));
+        $issues = [];
+        if (!$fields) {
+            $issues[] = 'Table missing';
+        } elseif ($missing) {
+            $issues[] = 'Missing columns: ' . implode(', ', $missing);
+        } elseif ($table === 'museum_exhibition_items' && $fields['sort_order']['IS_NULLABLE'] !== 'YES') {
+            $issues[] = 'sort_order must accept NULL';
+        } elseif ($table === 'module_wishlist_stores' && (int)$fields['store_url']['CHARACTER_MAXIMUM_LENGTH'] < 2000) {
+            $issues[] = 'store_url must support 2000 characters';
+        } elseif ($table === 'module_wishlist_items') {
+            foreach (['searching', 'shortlisted', 'ordered', 'acquired'] as $status) {
+                if (!str_contains($fields['status']['COLUMN_TYPE'], "'$status'")) {
+                    $issues[] = "Missing status '$status'";
+                }
+            }
+            if ($pdo->query("SELECT 1 FROM module_wishlist_items WHERE status IN ('wanted','buying','collected') LIMIT 1")->fetchColumn()) {
+                $issues[] = 'Legacy wishlist statuses still need conversion';
+            }
+        }
+        $checks[] = [
+            'name' => $table,
+            'status' => $issues ? 'FAIL' : 'PASS',
+            'detail' => $issues ? implode('. ', $issues) : 'Required columns present.',
+        ];
+    }
+    $setting = $pdo->query("SELECT 1 FROM settings WHERE setting_key = 'auto_backup_last_failure_at'")->fetchColumn();
+    $checks[] = [
+        'name' => 'Setting auto_backup_last_failure_at',
+        'status' => $setting ? 'PASS' : 'FAIL',
+        'detail' => $setting ? 'Setting present.' : 'Setting missing.',
+    ];
+    return ['all_passed' => !in_array('FAIL', array_column($checks, 'status'), true), 'checks' => $checks];
 }
 
 $executionResult = null;
-if ($action === 'run') {
-    $executionResult = runDatabaseUpdates($pdo, $updateSqlPath);
+try {
+    $absent = absentUpdateModules($pdo);
+    if ($action === 'run') {
+        $executionResult = runDatabaseUpdates($pdo, __DIR__ . '/../update.sql', $absent);
+    }
+    $verificationResult = verifyDatabaseSchema($pdo, $absent);
+} catch (Throwable $e) {
+    $verificationResult = [
+        'all_passed' => false,
+        'checks' => [['name' => 'Database verification', 'status' => 'FAIL', 'detail' => $e->getMessage()]],
+    ];
 }
-
-$verificationResult = verifyDatabaseSchema($pdo);
+$passed = ($executionResult['success'] ?? true) && $verificationResult['all_passed'];
 
 // ── CLI Output ───────────────────────────────────────────────────────────────
 if ($isCli) {
@@ -316,13 +298,13 @@ if ($isCli) {
 
     echo "--- Schema Verification Checklist ---\n";
     foreach ($verificationResult['checks'] as $chk) {
-        $badge = $chk['status'] === 'PASS' ? "[PASS]" : "[FAIL]";
+        $badge = "[{$chk['status']}]";
         echo "{$badge} {$chk['name']}: {$chk['detail']}\n";
     }
 
     echo "\n";
-    if ($verificationResult['all_passed']) {
-        echo ">>> OVERALL STATUS: ALL CHECKS PASSED. Database is healthy and up to date. <<<\n\n";
+    if ($passed) {
+        echo ">>> OVERALL STATUS: ALL APPLICABLE CHECKS PASSED. <<<\n\n";
         exit(0);
     } else {
         echo ">>> OVERALL STATUS: SOME CHECKS FAILED. Please review the errors above. <<<\n\n";
@@ -357,9 +339,13 @@ $serverVer = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
                     </p>
                 </div>
                 <div class="flex gap-2">
-                    <a href="?action=run" class="inline-flex items-center px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-xl transition shadow-sm">
-                        Run Updates & Verify
-                    </a>
+                    <form method="post">
+                        <input type="hidden" name="action" value="run">
+                        <input type="hidden" name="csrf_token" value="<?= htmlspecialchars(ensureCsrfToken()) ?>">
+                        <button type="submit" class="inline-flex items-center px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-xl transition shadow-sm">
+                            Run Updates &amp; Verify
+                        </button>
+                    </form>
                     <a href="?action=verify" class="inline-flex items-center px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm font-medium rounded-xl transition">
                         Verify Only
                     </a>
@@ -371,14 +357,14 @@ $serverVer = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
         </div>
 
         <!-- Overall Status Banner -->
-        <?php if ($verificationResult['all_passed']): ?>
+        <?php if ($passed): ?>
             <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-5 mb-6 flex items-start gap-4">
                 <div class="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center shrink-0 font-bold text-xl">
                     &check;
                 </div>
                 <div>
-                    <h2 class="text-lg font-bold text-emerald-900">Database is Healthy & Fully Synchronized</h2>
-                    <p class="text-sm text-emerald-700 mt-0.5">All required tables, columns, and settings from update.sql are present and verified.</p>
+                    <h2 class="text-lg font-bold text-emerald-900">All applicable checks passed</h2>
+                    <p class="text-sm text-emerald-700 mt-0.5">Review the checklist below for any optional modules that were skipped.</p>
                 </div>
             </div>
         <?php else: ?>
@@ -388,7 +374,7 @@ $serverVer = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
                 </div>
                 <div>
                     <h2 class="text-lg font-bold text-amber-900">Database Schema Requires Attention</h2>
-                    <p class="text-sm text-amber-700 mt-0.5">One or more schema verification checks did not pass. Click "Run Updates & Verify" to apply pending migrations.</p>
+                    <p class="text-sm text-amber-700 mt-0.5">Review the migration and verification results below. Back up your database before running updates.</p>
                 </div>
             </div>
         <?php endif; ?>
@@ -427,7 +413,11 @@ $serverVer = $pdo->getAttribute(PDO::ATTR_SERVER_VERSION);
                             <div class="font-semibold text-slate-900"><?= htmlspecialchars($chk['name']) ?></div>
                             <div class="text-slate-500 text-xs mt-0.5"><?= htmlspecialchars($chk['detail']) ?></div>
                         </div>
-                        <span class="shrink-0 px-2.5 py-1 rounded-full text-xs font-semibold <?= $chk['status'] === 'PASS' ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800' ?>">
+                        <span class="shrink-0 px-2.5 py-1 rounded-full text-xs font-semibold <?= match ($chk['status']) {
+                            'PASS' => 'bg-emerald-100 text-emerald-800',
+                            'SKIP' => 'bg-slate-100 text-slate-700',
+                            default => 'bg-rose-100 text-rose-800',
+                        } ?>">
                             <?= $chk['status'] ?>
                         </span>
                     </div>

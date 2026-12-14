@@ -2,8 +2,9 @@
 /**
  * update.php
  *
- * Entrypoint for database update and verification.
- * Forwards to scripts/update.php.
+ * php update.php --verify checks the schema without applying migrations.
+ * php update.php applies update.sql and verifies the result.
+ * The browser view opens in verification mode for signed-in administrators.
  */
 
 declare(strict_types=1);

@@ -19,11 +19,16 @@ ceCheck(in_array('original/person_0123456789abcdef01234567.png',$profile,true), 
 ceCheck(in_array('thumbnails/person_0123456789abcdef01234567.webp',$profile,true), 'Biography preview included');
 $media = MigrateService::mediaPathsForRows('media',[['file_path'=>'img_1_0123456789abcdef_1200.webp','media_type'=>'image']]);
 foreach (['thumbnails/img_1_0123456789abcdef_200.webp','thumbnails/img_1_0123456789abcdef_640.webp','thumbnails/img_1_0123456789abcdef_1200.webp','original/img_1_0123456789abcdef.png'] as $path) ceCheck(in_array($path,$media,true), 'Archive includes '.$path);
+$largeMedia = MigrateService::mediaPathsForRows('media', [['file_path' => 'img_1_0123456789abcdef_2400.webp', 'media_type' => 'image']]);
+foreach (['thumbnails/img_1_0123456789abcdef_400.webp', 'thumbnails/img_1_0123456789abcdef_640.webp', 'thumbnails/img_1_0123456789abcdef_2400.webp', 'original/img_1_0123456789abcdef.png'] as $path) {
+    ceCheck(in_array($path, $largeMedia, true), 'Archive includes ' . $path);
+}
 $pdo = new PDO('sqlite::memory:', null, null, [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION]);
 $pdo->exec('CREATE TABLE items(id INTEGER PRIMARY KEY,is_visible INTEGER)');
 $pdo->exec('CREATE TABLE media(id INTEGER PRIMARY KEY,item_id INTEGER,file_path TEXT,media_type TEXT)');
 $pdo->exec("INSERT INTO items VALUES(1,1),(2,0); INSERT INTO media VALUES(1,1,'img_1_0123456789abcdef_1200.webp','image'),(2,2,'img_1_0123456789abcdef_1200.webp','image')");
 $storage = null;
+session_set_save_handler(fn()=>true, fn()=>true, fn()=>'', fn()=>true, fn()=>true, fn()=>0);
 $image = imagecreatetruecolor(20,10);
 $source = $fixture . '/uploads/original/img_1_0123456789abcdef.png';
 imagepng($image,$source); unset($image);

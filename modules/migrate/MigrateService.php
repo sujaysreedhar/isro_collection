@@ -1,6 +1,8 @@
 <?php
 declare(strict_types=1);
 
+require_once __DIR__ . '/../../includes/MediaProcessor.php';
+
 class MigrateService
 {
     private const EXPORT_VERSION = 1;
@@ -115,11 +117,11 @@ class MigrateService
                 }
 
                 if ($mediaType === 'image') {
-                    self::addPath($paths, 'thumbnails/' . $filePath);
-                    self::addPath($paths, 'display/' . $filePath);
-                    if (preg_match('/^(img_\d+_[a-f0-9]{16})_1200\.webp$/', $filePath, $current)) {
-                        foreach ([200, 640] as $size) self::addPath($paths, 'thumbnails/' . $current[1] . '_' . $size . '.webp');
+                    foreach (MediaProcessor::mediaStoragePaths($filePath, 'image') as $path) {
+                        self::addPath($paths, $path);
                     }
+                    // Include older export layouts as well as the canonical storage keys.
+                    self::addPath($paths, 'display/' . $filePath);
                     self::addOriginalCandidates($paths, $filePath);
                 }
                 continue;
@@ -641,7 +643,7 @@ class MigrateService
         self::addPath($paths, 'original/' . $filePath);
         self::addPath($paths, 'originals/' . $filePath);
 
-        $base = preg_match('/^(img_\d+_[a-f0-9]{16})_1200\.webp$/', $filePath, $current) ? $current[1] : pathinfo($filePath, PATHINFO_FILENAME);
+        $base = MediaProcessor::itemImageBaseName($filePath) ?? pathinfo($filePath, PATHINFO_FILENAME);
         if ($base === '') {
             return;
         }

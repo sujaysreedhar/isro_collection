@@ -5,10 +5,11 @@ foreach ($mediaItems as $media): ?>
     <a href="<?= SITE_URL ?>/item/<?= $media['item_id'] ?>" class="masonry-item group block relative bg-gray-100 rounded-lg overflow-hidden border border-gray-200 hover:shadow-xl transition-all duration-300">
         <?php if ($media['media_type'] === 'image'): ?>
             <?php 
-                $imgSrc = MediaProcessor::url($media['file_path'], 'card', 'image', $storage ?? null);
-                $displaySrc = MediaProcessor::url($media['file_path'], 'display', 'image', $storage ?? null);
+                $image = MediaProcessor::galleryImage($media['file_path'], $media['dimensions'] ?? null, $storage ?? null);
             ?>
-            <img src="<?= htmlspecialchars($imgSrc) ?>" srcset="<?= htmlspecialchars($imgSrc) ?> 640w, <?= htmlspecialchars($displaySrc) ?> 1200w" sizes="(max-width: 768px) 100vw, 33vw" alt="<?= htmlspecialchars($media['title']) ?>" class="w-full object-cover group-hover:scale-105 transition-transform duration-500" loading="lazy">
+            <img src="<?= htmlspecialchars($image['src']) ?>"
+                 <?php if ($image['srcset']): ?>srcset="<?= htmlspecialchars($image['srcset']) ?>" sizes="(max-width: 768px) 100vw, 33vw"<?php endif; ?>
+                 alt="<?= htmlspecialchars($media['title']) ?>" class="w-full object-cover group-hover:scale-105 transition-transform duration-500" loading="lazy">
         <?php elseif ($media['media_type'] === 'youtube'): ?>
             <?php $ytId = MediaProcessor::extractYoutubeId($media['youtube_url']); ?>
             <div class="relative w-full pb-[56.25%] bg-black">

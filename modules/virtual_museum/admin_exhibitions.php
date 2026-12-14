@@ -7,20 +7,22 @@ $baseUrl = SITE_URL . '/admin/module_page.php?m=virtual_museum';
 $action = $_GET['action'] ?? 'list';
 $id = (int) ($_GET['id'] ?? 0);
 
-$sourceOptions = ['category' => [], 'collection' => [], 'tag' => []];
-try { $sourceOptions['category'] = $pdo->query('SELECT id, name FROM categories ORDER BY name')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
-try { $sourceOptions['collection'] = $pdo->query('SELECT id, title AS name FROM collections ORDER BY title')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
-try { $sourceOptions['tag'] = $pdo->query('SELECT id, name FROM tags ORDER BY name')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
-
-$exhibition = $id > 0 ? $this->getExhibitionById($id) : null;
 $isEditor = in_array($action, ['new', 'edit'], true);
+$sourceOptions = ['category' => [], 'collection' => [], 'tag' => []];
+if ($isEditor) {
+    try { $sourceOptions['category'] = $pdo->query('SELECT id, name FROM categories ORDER BY name')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
+    try { $sourceOptions['collection'] = $pdo->query('SELECT id, title AS name FROM collections ORDER BY title')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
+    try { $sourceOptions['tag'] = $pdo->query('SELECT id, name FROM tags ORDER BY name')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
+}
+$exhibition = $isEditor && $id > 0 ? $this->getExhibitionById($id) : null;
 $sources = $exhibition ? $this->getExhibitionSources($id, $exhibition) : [];
 $overrides = $exhibition ? $this->getExhibitionOverrides($id) : [];
-$resolved = $exhibition ? $this->resolveItems($exhibition) : [];
+$resolved = $exhibition ? $this->resolveItems($exhibition, $sources, $overrides) : [];
 
 $exhibitions = [];
 if (!$isEditor) {
     try { $exhibitions = $pdo->query('SELECT * FROM museum_exhibitions ORDER BY created_at DESC')->fetchAll(PDO::FETCH_ASSOC); } catch (Throwable $e) {}
+    $summaries = $this->exhibitionSummaries($exhibitions);
 }
 
 $icon = static function (string $path, string $class = 'w-5 h-5'): string {
@@ -235,10 +237,9 @@ article.vm-card:hover {
         <?php else: ?>
             <div class="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
                 <?php foreach ($exhibitions as $ex):
-                    $items = $this->resolveItems($ex);
-                    $cover = $items[0]['thumb'] ?? null;
-                    $exSources = $this->getExhibitionSources((int) $ex['id'], $ex);
-                    $sourceText = count($exSources) . ' source' . (count($exSources) === 1 ? '' : 's');
+                    $summary = $summaries[$ex['id']];
+                    $cover = $summary['cover'];
+                    $sourceText = $summary['source_count'] . ' source' . ($summary['source_count'] === 1 ? '' : 's');
                 ?>
                 <article class="vm-card rounded-2xl overflow-hidden flex flex-col" data-exhibition-id="<?= (int) $ex['id'] ?>">
                     <div class="aspect-[16/8] bg-[#101b27] relative overflow-hidden">
@@ -250,7 +251,7 @@ article.vm-card:hover {
                     </div>
                     <div class="p-5 flex-1">
                         <h2 class="text-lg font-bold line-clamp-1"><?= htmlspecialchars($ex['title']) ?></h2>
-                        <p class="text-xs text-[#8fa1b3] mt-2"><?= count($items) ?> items · <?= htmlspecialchars($sourceText) ?> · <?= htmlspecialchars(ucwords(str_replace('_', ' ', $ex['layout'] ?? 'grand_hall'))) ?></p>
+                        <p class="text-xs text-[#8fa1b3] mt-2"><?= $summary['item_count'] ?> items · <?= htmlspecialchars($sourceText) ?> · <?= htmlspecialchars(ucwords(str_replace('_', ' ', $ex['layout'] ?? 'grand_hall'))) ?></p>
                     </div>
                     <div class="px-5 pb-5 flex flex-wrap gap-2">
                         <a class="vm-btn vm-secondary text-xs flex-1" href="<?= $baseUrl ?>&action=edit&id=<?= (int) $ex['id'] ?>">Edit</a>
@@ -314,6 +315,7 @@ article.vm-card:hover {
                     <aside class="rounded-xl border border-[#2a3a4d] bg-[#0d1722] p-4 xl:sticky xl:top-4 self-start">
                         <h3 class="font-bold">Hand-pick items</h3><p class="text-xs text-[#8fa1b3] mt-1 mb-4">Search the complete visible catalog.</p>
                         <input id="vm-item-search" class="vm-input" type="search" placeholder="Title or registration no.">
+                        <p id="vm-search-status" class="text-sm text-[#8fa1b3]" role="status"></p>
                         <div id="vm-item-results" class="space-y-2 mt-4 max-h-[460px] overflow-y-auto vm-scroll"></div>
                         <button id="vm-load-more" type="button" class="vm-btn vm-secondary w-full mt-3 hidden">Load more</button>
                     </aside>
@@ -394,14 +396,17 @@ let sources=[...config.sources];
 const overrides=new Map(Object.entries(config.overrides).map(([id,row])=>[Number(id),{selection_state:row.selection_state,sort_order:row.sort_order}]));
 let order=config.resolved.map(item=>Number(item.id));
 const itemById=new Map(config.resolved.map(item=>[Number(item.id),item]));
-let theme=config.theme, layout=config.layout, centerpiece=config.centerpiece, active='details', searchPage=1, searchTerm='';
+let theme=config.theme, layout=config.layout, centerpiece=config.centerpiece, active='details', searchPage=0, searchTerm='';
 const steps=['details','sources','curation','room_publish'];
 
 function setDirty(){dirty=true;$('vm-save-status').textContent='Unsaved changes';}
 window.addEventListener('beforeunload',e=>{if(dirty){e.preventDefault();e.returnValue='';}});
-document.querySelectorAll('input,textarea').forEach(el=>el.addEventListener('input',setDirty));
+document.querySelectorAll('.vm-stage input:not([type="search"]), .vm-stage textarea').forEach(el=>el.addEventListener('input',setDirty));
 
-function showStep(step){active=steps.includes(step)?step:'details';document.querySelectorAll('.vm-stage').forEach(el=>el.classList.toggle('is-active',el.dataset.step===active));document.querySelectorAll('.vm-step').forEach(el=>el.setAttribute('aria-current',el.dataset.step===active?'step':'false'));$('vm-previous-stage').classList.toggle('invisible',active==='details');$('vm-save-stage').textContent=active==='room_publish'?'Save exhibition':'Save and continue';history.replaceState(null,'',`${BASE}&action=${exhibitionId?'edit':'new'}${exhibitionId?`&id=${exhibitionId}`:''}&step=${active}`);steps.forEach((s,i)=>{const dot=$('vm-check-'+s);if(dot)dot.className=steps.indexOf(active)>=i?'float-right text-[#d2a566]':'float-right text-[#8fa1b3]';});}
+function showStep(step){
+    active=steps.includes(step)?step:'details';
+    if (active === 'curation' && !searchPage && !searchRequest) searchItems();
+    document.querySelectorAll('.vm-stage').forEach(el=>el.classList.toggle('is-active',el.dataset.step===active));document.querySelectorAll('.vm-step').forEach(el=>el.setAttribute('aria-current',el.dataset.step===active?'step':'false'));$('vm-previous-stage').classList.toggle('invisible',active==='details');$('vm-save-stage').textContent=active==='room_publish'?'Save exhibition':'Save and continue';history.replaceState(null,'',`${BASE}&action=${exhibitionId?'edit':'new'}${exhibitionId?`&id=${exhibitionId}`:''}&step=${active}`);steps.forEach((s,i)=>{const dot=$('vm-check-'+s);if(dot)dot.className=steps.indexOf(active)>=i?'float-right text-[#d2a566]':'float-right text-[#8fa1b3]';});}
 document.querySelectorAll('.vm-step').forEach(btn=>btn.addEventListener('click',()=>showStep(btn.dataset.step)));
 $('vm-previous-stage').addEventListener('click',()=>showStep(steps[Math.max(0,steps.indexOf(active)-1)]));
 
@@ -418,13 +423,72 @@ function moveItem(id,delta){const at=order.indexOf(id),to=Math.max(0,Math.min(or
 function excludeItem(id){order=order.filter(x=>x!==id);overrides.set(id,{selection_state:'exclude',sort_order:null});setDirty();renderCurated();}
 function renderCurated(){
     $('vm-resolved-count').textContent=order.length;$('vm-excluded-count').textContent=[...overrides.values()].filter(v=>v.selection_state==='exclude').length;
-    $('vm-curated-grid').innerHTML=order.map((id,i)=>{const item=itemById.get(id)||{id,title:`Item #${id}`,thumb:''};return `<article draggable="true" data-curated-id="${id}" class="vm-item-card rounded-xl border border-[#34485e] bg-[#111c28] p-3 flex gap-3 items-center"><span class="text-xs text-[#8fa1b3] w-6">${i+1}</span><img src="${esc(item.thumb)}" alt="" class="w-16 h-16 rounded-lg bg-[#0b1119] object-cover"><div class="min-w-0 flex-1"><strong class="text-sm line-clamp-2">${esc(item.title)}</strong><span class="text-xs text-[#8fa1b3]">${esc(item.reg||'')}</span></div><div class="grid gap-1"><button type="button" class="vm-action w-9 h-9 rounded-lg bg-white/5" data-move="-1" aria-label="Move ${esc(item.title)} up">↑</button><button type="button" class="vm-action w-9 h-9 rounded-lg bg-white/5" data-move="1" aria-label="Move ${esc(item.title)} down">↓</button><button type="button" class="vm-action w-9 h-9 rounded-lg bg-rose-500/10 text-rose-300" data-exclude aria-label="Remove ${esc(item.title)}">×</button></div></article>`}).join('')||'<div class="rounded-xl border border-dashed border-[#40556b] p-10 text-center text-[#8fa1b3]">Save sources or hand-pick items to build the sequence.</div>';
+    $('vm-curated-grid').innerHTML=order.map((id,i)=>{const item=itemById.get(id)||{id,title:`Item #${id}`,thumb:''};return `<article draggable="true" data-curated-id="${id}" class="vm-item-card rounded-xl border border-[#34485e] bg-[#111c28] p-3 flex gap-3 items-center"><span class="text-xs text-[#8fa1b3] w-6">${i+1}</span><img loading="lazy" decoding="async" src="${esc(item.thumb)}" alt="" class="w-16 h-16 rounded-lg bg-[#0b1119] object-cover"><div class="min-w-0 flex-1"><strong class="text-sm line-clamp-2">${esc(item.title)}</strong><span class="text-xs text-[#8fa1b3]">${esc(item.reg||'')}</span></div><div class="grid gap-1"><button type="button" class="vm-action w-9 h-9 rounded-lg bg-white/5" data-move="-1" aria-label="Move ${esc(item.title)} up">↑</button><button type="button" class="vm-action w-9 h-9 rounded-lg bg-white/5" data-move="1" aria-label="Move ${esc(item.title)} down">↓</button><button type="button" class="vm-action w-9 h-9 rounded-lg bg-rose-500/10 text-rose-300" data-exclude aria-label="Remove ${esc(item.title)}">×</button></div></article>`}).join('')||'<div class="rounded-xl border border-dashed border-[#40556b] p-10 text-center text-[#8fa1b3]">Save sources or hand-pick items to build the sequence.</div>';
     document.querySelectorAll('[data-curated-id]').forEach(card=>{const id=Number(card.dataset.curatedId);card.querySelectorAll('[data-move]').forEach(b=>b.addEventListener('click',()=>moveItem(id,Number(b.dataset.move))));card.querySelector('[data-exclude]').addEventListener('click',()=>excludeItem(id));card.addEventListener('dragstart',()=>{card.setAttribute('aria-grabbed','true');card.dataset.dragging='1';});card.addEventListener('dragend',()=>{card.setAttribute('aria-grabbed','false');delete card.dataset.dragging;});card.addEventListener('dragover',e=>e.preventDefault());card.addEventListener('drop',e=>{e.preventDefault();const from=document.querySelector('[data-dragging="1"]');if(!from)return;const fromId=Number(from.dataset.curatedId),fromAt=order.indexOf(fromId),toAt=order.indexOf(id);order.splice(fromAt,1);order.splice(toAt,0,fromId);normalizeOrder();setDirty();renderCurated();});});
 }
-async function searchItems(reset=true){if(reset){searchPage=1;$('vm-item-results').innerHTML='';}const params=new URLSearchParams({action:'museum_item_search',q:searchTerm,page:String(searchPage)});const r=await fetch(`${AJAX}?${params}`);const d=await r.json();if(!d.success)throw new Error(d.error);$('vm-item-results').insertAdjacentHTML('beforeend',d.items.map(item=>`<button type="button" class="vm-action w-full flex gap-3 items-center text-left rounded-lg border border-[#34485e] p-2 hover:border-[#d2a566]" data-add-item="${item.id}"><img src="${esc(item.thumb)}" alt="" class="w-12 h-12 rounded object-cover"><span class="min-w-0"><strong class="text-xs line-clamp-2">${esc(item.title)}</strong><small class="text-[#8fa1b3]">${esc(item.reg||'')}</small></span></button>`).join(''));d.items.forEach(item=>itemById.set(Number(item.id),item));document.querySelectorAll('[data-add-item]').forEach(btn=>btn.onclick=()=>{const id=Number(btn.dataset.addItem);if(!order.includes(id))order.push(id);normalizeOrder();setDirty();renderCurated();});$('vm-load-more').classList.toggle('hidden',!d.has_more);}
-let timer;$('vm-item-search').addEventListener('input',e=>{clearTimeout(timer);searchTerm=e.target.value.trim();timer=setTimeout(()=>searchItems(true).catch(err=>$('vm-error').textContent=err.message),250);});$('vm-load-more').addEventListener('click',()=>{searchPage++;searchItems(false);});
+let searchRequest, timer;
+const results = $('vm-item-results');
+const loadMore = $('vm-load-more');
+const searchStatus = $('vm-search-status');
+async function searchItems(reset = true) {
+    searchRequest?.abort();
+    searchStatus.textContent = '';
+    const request = searchRequest = new AbortController();
+    if (reset) {
+        searchPage = 0;
+        results.replaceChildren();
+        loadMore.classList.add('hidden');
+    }
+    loadMore.disabled = true;
+    const page = searchPage + 1;
+    const params = new URLSearchParams({action:'museum_item_search', q:searchTerm, page:String(page)});
+    try {
+        const response = await fetch(`${AJAX}?${params}`, {signal:request.signal});
+        const data = await response.json();
+        if (request.signal.aborted) return;
+        if (!data.success) throw new Error(data.error);
+        searchPage = page;
+        if (reset && !data.items.length) searchStatus.textContent = 'No matching items.';
+        data.items.forEach(item => itemById.set(Number(item.id),item));
+        results.insertAdjacentHTML('beforeend', data.items.map(item => `<button type="button" class="vm-action w-full flex gap-3 items-center text-left rounded-lg border border-[#34485e] p-2 hover:border-[#d2a566]" data-add-item="${item.id}"><img loading="lazy" decoding="async" src="${esc(item.thumb)}" alt="" class="w-12 h-12 rounded object-cover"><span class="min-w-0"><strong class="text-xs line-clamp-2">${esc(item.title)}</strong><small class="text-[#8fa1b3]">${esc(item.reg||'')}</small></span></button>`).join(''));
+        loadMore.classList.toggle('hidden', !data.has_more);
+    } catch (error) {
+        if (!request.signal.aborted) searchStatus.textContent = 'Could not load results. Please try again.';
+    } finally {
+        if (request === searchRequest) {
+            loadMore.disabled = false;
+            searchRequest = null;
+        }
+    }
+}
+results.addEventListener('click', event => {
+    const button = event.target.closest('[data-add-item]');
+    if (!button) return;
+    const id = Number(button.dataset.addItem);
+    if (order.includes(id)) return;
+    order.push(id);
+    normalizeOrder();
+    setDirty();
+    renderCurated();
+});
+$('vm-item-search').addEventListener('input', event => {
+    clearTimeout(timer);
+    searchRequest?.abort();
+    loadMore.classList.add('hidden');
+    searchTerm = event.target.value.trim();
+    timer = setTimeout(() => searchItems(), 250);
+});
+loadMore.addEventListener('click', () => searchItems(false));
 
-function selectChoice(kind,value){if(kind==='theme')theme=value;else if(kind==='layout')layout=value;else centerpiece=value;document.querySelectorAll(`[data-${kind}]`).forEach(el=>el.setAttribute('aria-checked',el.dataset[kind]===value?'true':'false'));setDirty();updateWarning();}
+function selectChoice(kind,value){
+    const current = {theme,layout,centerpiece}[kind];
+    if(kind==='theme') theme=value;
+    else if(kind==='layout') layout=value;
+    else centerpiece=value;
+    document.querySelectorAll(`[data-${kind}]`).forEach(el=>el.setAttribute('aria-checked',el.dataset[kind]===value?'true':'false'));
+    if(current!==value) setDirty();
+    updateWarning();
+}
 document.querySelectorAll('[data-theme]').forEach(el=>el.addEventListener('click',()=>selectChoice('theme',el.dataset.theme)));
 document.querySelectorAll('[data-layout]').forEach(el=>el.addEventListener('click',()=>selectChoice('layout',el.dataset.layout)));
 document.querySelectorAll('[data-centerpiece]').forEach(el=>el.addEventListener('click',()=>selectChoice('centerpiece',el.dataset.centerpiece)));
@@ -432,6 +496,6 @@ function updateWarning(){const min={grand_hall:1,l_gallery:12,courtyard_loop:24}
 
 $('vm-save-stage').addEventListener('click',async()=>{const btn=$('vm-save-stage'),error=$('vm-error');error.classList.add('hidden');btn.disabled=true;btn.textContent='Saving…';$('vm-save-status').textContent='Saving changes';try{const b=new URLSearchParams({action:'museum_save',stage:active,id:String(exhibitionId)});if(active==='details'){b.set('title',$('vm-title').value.trim());b.set('description',$('vm-description').value.trim());b.set('item_limit',$('vm-item-limit').value);}else if(active==='sources'){b.set('sources_json',JSON.stringify(sources));}else if(active==='curation'){normalizeOrder();b.set('items_json',JSON.stringify([...overrides].map(([item_id,row])=>({item_id,...row}))));}else{b.set('theme',theme);b.set('layout',layout);b.set('centerpiece',centerpiece);if($('vm-published').checked)b.set('is_published','1');}const d=await post(b);dirty=false;$('vm-save-status').textContent='Saved';if(active==='details'&&!exhibitionId){exhibitionId=d.id;location.href=`${BASE}&action=edit&id=${d.id}&step=sources`;return;}const next=steps[steps.indexOf(active)+1];if(next){if(active==='sources'||active==='curation'){location.href=`${BASE}&action=edit&id=${exhibitionId}&step=${next}`;return;}showStep(next);}}catch(e){error.textContent=e.message;error.classList.remove('hidden');error.focus();}finally{btn.disabled=false;btn.textContent=active==='room_publish'?'Save exhibition':'Save and continue';}});
 
-renderSources();renderSourceResults();renderCurated();searchItems(true);selectChoice('theme',theme);selectChoice('layout',layout);selectChoice('centerpiece',centerpiece);dirty=false;showStep(new URLSearchParams(location.search).get('step')||'details');
+renderSources();renderSourceResults();renderCurated();selectChoice('theme',theme);selectChoice('layout',layout);selectChoice('centerpiece',centerpiece);showStep(new URLSearchParams(location.search).get('step')||'details');
 })();
 </script>

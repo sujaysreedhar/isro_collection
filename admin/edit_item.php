@@ -1089,7 +1089,7 @@ $preselected = json_encode(array_map('intval', $linkedNarratives));
             croppedBlobs[0] = blob; // Mark the 1st file as cropped
             closeCropModal();
             updateCropPreview();
-        }, 'image/webp', 0.9);
+        }, 'image/webp', 0.95);
     });
 
     // Intercept form submission to inject cropped blob and preserve others

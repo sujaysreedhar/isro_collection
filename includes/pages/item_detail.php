@@ -58,6 +58,9 @@ $hasIsPrimary = AppConfig::get('media_has_is_primary', '0') === '1';
 $mediaStmt = $pdo->prepare("SELECT * FROM media WHERE item_id = :id ORDER BY " . ($hasIsPrimary ? "is_primary DESC, " : "") . "upload_date ASC");
 $mediaStmt->execute([':id' => $id]);
 $mediaItems   = $mediaStmt->fetchAll();
+// Glass and Modern Blue support these types in their switchable media viewers.
+$allMedia = array_values(array_filter($mediaItems, static fn($m) =>
+    in_array($m['media_type'] ?? '', ['image', 'document', 'video', 'youtube'], true)));
 $imageMedia   = array_values(array_filter($mediaItems, fn($m) => ($m['media_type'] ?? 'image') === 'image'));
 $pdfMedia     = array_values(array_filter($mediaItems, fn($m) => ($m['media_type'] ?? '') === 'pdf'));
 $youtubeMedia = array_values(array_filter($mediaItems, fn($m) => ($m['media_type'] ?? '') === 'youtube'));

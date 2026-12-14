@@ -9,7 +9,7 @@ $offset = ($page - 1) * $perPage;
 
 // Fetch media items with pagination
 $stmt = $pdo->prepare("
-    SELECT m.file_path, m.media_type, m.youtube_url, i.id as item_id, i.title, i.reg_number
+    SELECT m.file_path, m.media_type, m.youtube_url, m.dimensions, i.id as item_id, i.title, i.reg_number
     FROM media m
     INNER JOIN items i ON m.item_id = i.id
     WHERE i.is_visible = 1 AND m.media_type IN ('image', 'youtube')

@@ -177,7 +177,7 @@ class SearchEngine {
     }
 
     /** Helper to build where clauses to avoid repetition */
-    private function buildWhere(array $params, bool $excludeHasImages = false): array {
+    private function buildWhere(array $params, string $originalSearchTerm, bool $excludeHasImages = false): array {
         $where = [];
         $joinBindings = [];
         $whereBindings = [];
@@ -213,17 +213,23 @@ class SearchEngine {
             foreach ($tags as $t) $joinBindings[] = $t;
         }
 
-        if (!empty($searchTerm)) {
+        if ($searchTerm !== '') {
+            $searchWhere = "MATCH(i.title, i.physical_description) AGAINST(? IN NATURAL LANGUAGE MODE)"
+                . " OR i.title LIKE ? OR i.physical_description LIKE ? OR i.production_date LIKE ? OR i.credit_line LIKE ?"
+                . " OR i.reg_number LIKE ?";
             $boolTerm = $this->buildBooleanSearchTerm($searchTerm);
             if ($boolTerm !== null) {
-                $where[] = "(MATCH(i.title, i.physical_description) AGAINST(? IN BOOLEAN MODE) OR MATCH(i.title, i.physical_description) AGAINST(? IN NATURAL LANGUAGE MODE) OR i.title LIKE ? OR i.physical_description LIKE ? OR i.production_date LIKE ? OR i.credit_line LIKE ?)";
-                array_push($whereBindings, $boolTerm, $searchTerm);
-            } else {
-                $where[] = "(MATCH(i.title, i.physical_description) AGAINST(? IN NATURAL LANGUAGE MODE) OR i.title LIKE ? OR i.physical_description LIKE ? OR i.production_date LIKE ? OR i.credit_line LIKE ?)";
-                $whereBindings[] = $searchTerm;
+                $searchWhere = "MATCH(i.title, i.physical_description) AGAINST(? IN BOOLEAN MODE) OR " . $searchWhere;
+                $whereBindings[] = $boolTerm;
             }
             $likeTerm = '%' . $searchTerm . '%';
-            array_push($whereBindings, $likeTerm, $likeTerm, $likeTerm, $likeTerm);
+            // Registration numbers use the original input to preserve spelling and leading zeros.
+            array_push($whereBindings, $searchTerm, $likeTerm, $likeTerm, $likeTerm, $likeTerm, '%' . $originalSearchTerm . '%');
+            if (preg_match('/^[a-z]+[ -]*[0-9]+$/iD', $originalSearchTerm)) {
+                $searchWhere .= " OR REPLACE(REPLACE(i.reg_number, '-', ''), ' ', '') LIKE ?";
+                $whereBindings[] = '%' . str_replace(['-', ' '], '', $originalSearchTerm) . '%';
+            }
+            $where[] = "({$searchWhere})";
         }
 
         if (!empty($categoryIds)) {
@@ -280,7 +286,7 @@ class SearchEngine {
             }
         }
 
-        $baseParts = $this->buildWhere($params);
+        $baseParts = $this->buildWhere($params, $originalSearchTerm);
 
         // ── 1. Count total matching items (before limit) ────────────────
         $countSql = "SELECT COUNT(DISTINCT i.id) FROM items i " . $baseParts['join'];
@@ -348,7 +354,7 @@ class SearchEngine {
         $materialFacets = $matStmt->fetchAll(PDO::FETCH_ASSOC);
 
         // ── 4. Has-images count ──────────────────────────────────────────
-        $imgParts = $this->buildWhere($params, true); // exclude has_image join to get raw count
+        $imgParts = $this->buildWhere($params, $originalSearchTerm, true); // exclude has_image join to get raw count
         $imgSql = "SELECT COUNT(DISTINCT i.id) FROM items i INNER JOIN media m ON i.id = m.item_id " . $imgParts['join'];
         if ($imgParts['where']) $imgSql .= " WHERE " . implode(" AND ", $imgParts['where']);
         $imgStmt = $this->db->prepare($imgSql);

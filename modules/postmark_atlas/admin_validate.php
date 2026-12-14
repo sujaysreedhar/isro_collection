@@ -1,6 +1,6 @@
 <?php
 // modules/postmark_atlas/admin_validate.php
-// Coordinate Validator – cross-checks stored lat/lng against Google Geocoding API.
+// Coordinate Validator – preview coordinates from a selected source before saving.
 // No data is loaded until the user selects a State and clicks Validate.
 
 if (!defined('SITE_URL')) exit;
@@ -394,8 +394,9 @@ tr.row-updated {
 <div class="vld-hero">
     <h2><i class="fa-solid fa-satellite-dish mr-2 text-sky-400"></i>Coordinate Validator</h2>
     <p>
-        Cross-check stored GPS coordinates against Google Geocoding or OpenStreetMap — by state.
-        Select a state and provider, then click <strong style="color:#e2e8f0">Validate</strong> to start.
+        Choose a state and source to compare coordinates before saving changes.
+        <a href="https://thephilatelist.in/ppc/" target="_blank" rel="noopener noreferrer" style="color:#7dd3fc;text-decoration:underline;">The Philatelist</a>
+        matches by PIN code. Some points mark only the approximate PIN area.
     </p>
     <div style="display:flex; gap:20px; margin-top:18px; flex-wrap:wrap;">
         <div style="font-size:13px; color:#94a3b8;">
@@ -442,7 +443,7 @@ tr.row-updated {
 <div class="vld-no-api">
     <i class="fa-solid fa-circle-info mr-2"></i>
     <strong>Google Maps API Key Not Configured.</strong>
-    Google Maps Geocoding is disabled, but you can validate coordinates for free using <strong>OpenStreetMap (Nominatim)</strong> without an API key or billing account.
+    The Philatelist and OpenStreetMap are available without a key.
 </div>
 <?php endif; ?>
 
@@ -464,10 +465,11 @@ tr.row-updated {
     </div>
 
     <div class="vld-field">
-        <label for="vld-provider-select"><i class="fa-solid fa-satellite mr-1"></i>Geocoding Provider</label>
+        <label for="vld-provider-select"><i class="fa-solid fa-satellite mr-1"></i>Coordinate Source</label>
         <select id="vld-provider-select" class="vld-select" style="min-width: 230px;">
+            <option value="philatelist" selected>The Philatelist PPC (PIN code)</option>
             <option value="google" <?= empty($gmapsKey) ? 'disabled' : '' ?>>Google Maps Geocoding <?= empty($gmapsKey) ? '(No API Key)' : '' ?></option>
-            <option value="osm" <?= empty($gmapsKey) ? 'selected' : '' ?>>OpenStreetMap / Nominatim (Free)</option>
+            <option value="osm">OpenStreetMap / Nominatim (Free)</option>
         </select>
     </div>
 
@@ -528,7 +530,7 @@ tr.row-updated {
                     <th>District</th>
                     <th>PIN</th>
                     <th>Stored Coords</th>
-                    <th id="th-result-coords">Geocoded Coords</th>
+                    <th id="th-result-coords">Proposed Coords</th>
                     <th>Deviation</th>
                     <th>Status</th>
                     <th id="th-result-label">Geocoded Result</th>
@@ -636,8 +638,10 @@ const summaryEl      = document.getElementById('vld-summary');
 const resultsWrap    = document.getElementById('vld-results-wrap');
 const tbody          = document.getElementById('vld-tbody');
 const footerEl       = document.getElementById('vld-footer');
+const sourceNames    = {philatelist: 'The Philatelist', google: 'Google Maps', osm: 'OpenStreetMap'};
 
 function checkValidationReady() {
+    stateSelect.disabled = providerSelect.disabled = false;
     const state = stateSelect.value;
     const provider = providerSelect ? providerSelect.value : 'google';
     if (!state) {
@@ -679,6 +683,7 @@ validateBtn.addEventListener('click', async () => {
     const provider = providerSelect ? providerSelect.value : 'google';
     const threshold = parseFloat(thresholdInput.value) || 5;
     const stateLabel = state === 'ALL' ? 'All States' : state;
+    const providerLabel = sourceNames[provider];
 
     // Reset
     stopped = false;
@@ -687,14 +692,17 @@ validateBtn.addEventListener('click', async () => {
     tbody.innerHTML = '';
     summaryEl.style.display = 'none';
     resultsWrap.style.display = 'none';
+    document.getElementById('vld-bulk-bar').style.display = 'none';
+    document.getElementById('vld-bulk-status').textContent = '';
+    document.getElementById('th-result-label').textContent = providerLabel;
     dismissErrorBanner();
 
     // Show progress
     progressWrap.style.display = 'block';
-    progressText.textContent = `Loading locations for ${stateLabel}…`;
+    progressText.textContent = `Loading locations for ${stateLabel} via ${providerLabel}…`;
     barFill.style.width = '0%';
     progressPct.textContent = '0%';
-    validateBtn.disabled = true;
+    stateSelect.disabled = providerSelect.disabled = validateBtn.disabled = true;
     stopBtn.style.display = 'inline-flex';
 
     /* ── Load locations via admin AJAX ── */
@@ -703,6 +711,7 @@ validateBtn.addEventListener('click', async () => {
         const fd = new FormData();
         fd.append('action', 'get_locations_by_state');
         fd.append('state', state);
+        fd.append('provider', provider);
         fd.append('csrf_token', CSRF_TOKEN);
 
         const r = await fetch(AJAX_URL, { method: 'POST', body: fd });
@@ -724,7 +733,6 @@ validateBtn.addEventListener('click', async () => {
     }
 
     locations = locs;
-    const providerLabel = provider === 'google' ? 'Google Maps' : 'OpenStreetMap';
     progressText.textContent = `Validating 0 / ${locs.length} for ${stateLabel} via ${providerLabel}…`;
     resultsWrap.style.display = 'block';
 
@@ -752,7 +760,16 @@ validateBtn.addEventListener('click', async () => {
         let isFatalAuthError = false;
         let fatalErrorMsg = '';
 
-        if (provider === 'google') {
+        if (provider === 'philatelist') {
+            const match = loc.ppc_match;
+            if (Number.isFinite(match?.lat) && Number.isFinite(match?.lng)) {
+                geoLat = match.lat;
+                geoLng = match.lng;
+                geoLabel = match.display_name;
+            } else {
+                geoLabel = match?.error || 'No PPC match available.';
+            }
+        } else if (provider === 'google') {
             const query = `${loc.post_office} Post Office, ${loc.district}, ${loc.state}, India ${loc.pin_code}`;
             try {
                 const geo = await geocodeAddressGoogle(query);
@@ -830,24 +847,28 @@ validateBtn.addEventListener('click', async () => {
                 }
             }
         } else {
-            result.status      = !hasStoredCoords ? 'nocoords' : 'skip';
+            result.status      = provider === 'philatelist' || hasStoredCoords ? 'skip' : 'nocoords';
             result.googleLabel = geoLabel;
         }
 
         results.push(result);
         appendRow(result, i);
-        updateSummary(threshold);
-
-        // Rate-limiting: ~210ms for Google, ~1050ms for OSM (as per Nominatim policy)
-        const delayMs = provider === 'osm' ? 1050 : 210;
-        await new Promise(res => setTimeout(res, delayMs));
+        // PPC matches arrive in one batch. Only the other sources make per-row requests.
+        if (provider !== 'philatelist') {
+            updateSummary(threshold);
+            await new Promise(res => setTimeout(res, provider === 'osm' ? 1050 : 210));
+        }
     }
 
     /* ── Done ── */
+    if (results.length) {
+        updateSummary(threshold);
+        updateFooter();
+    }
     if (!stopped) {
         barFill.style.width = '100%';
         progressPct.textContent = '100%';
-        progressText.textContent = `✅ Done — validated ${results.length} location(s) in "${stateLabel}".`;
+        progressText.textContent = `✅ Done — checked ${results.length} location(s) in "${stateLabel}" via ${providerLabel}.`;
     }
 
     stopBtn.style.display = 'none';
@@ -921,17 +942,19 @@ function appendRow(result, idx) {
     }
 
     tbody.appendChild(tr);
-    updateFooter();
+    if (!loc.ppc_match) updateFooter();
 }
 
 /* ── Update a single row's coordinates ── */
-async function updateCoords(btn, id, newLat, newLng) {
+async function updateCoords(btn, id, newLat, newLng, bulk = false) {
     btn.disabled = true;
     btn.innerHTML = '<i class="fa-solid fa-spinner fa-spin"></i> Saving…';
 
     try {
+        const match = results.find(r => String(r.loc.id) === String(id));
         const fd = new FormData();
         fd.append('action',     'update_postmark_coords');
+        if (match?.loc.ppc_match) fd.append('provider', 'philatelist');
         fd.append('csrf_token', CSRF_TOKEN);
         fd.append('id',         id);
         fd.append('latitude',   newLat);
@@ -964,13 +987,20 @@ async function updateCoords(btn, id, newLat, newLng) {
         }
 
         // Also patch the matching result object so summary stays consistent
-        const match = results.find(r => String(r.loc.id) === String(id));
         if (match) { match.status = 'updated'; }
+        if (!bulk) updateSummary(parseFloat(thresholdInput.value) || 5);
+        return true;
 
     } catch (err) {
         btn.disabled = false;
         btn.innerHTML = '<i class="fa-solid fa-location-crosshairs"></i> Update';
-        alert('Error: ' + err.message);
+        if (bulk) {
+            btn.title = err.message;
+            btn.textContent = 'Retry';
+        } else {
+            alert('Error: ' + err.message);
+        }
+        return false;
     }
 }
 
@@ -980,28 +1010,31 @@ async function bulkUpdateFlagged() {
         (r.status === 'warn' || r.status === 'bad' || r.status === 'nocoords') && r.googleLat !== null
     );
     if (!flagged.length) { alert('No flagged rows to update.'); return; }
-    if (!confirm(`Update coordinates for ${flagged.length} flagged location(s) from geocoded results?\n\nThis overwrites stored lat/lng. Locked locations will be skipped by the server.`)) return;
+    const approximate = flagged.filter(r => r.loc.ppc_match?.approx).length;
+    const warning = approximate ? `\n${approximate} of these are approximate PIN-area coordinates.` : '';
+    if (!confirm(`Update coordinates for ${flagged.length} flagged location(s)?${warning}\n\nThis overwrites stored lat/lng. Locked locations will be skipped by the server.`)) return;
 
     const bulkBtn = document.getElementById('vld-bulk-update-btn');
     const bulkStatus = document.getElementById('vld-bulk-status');
-    bulkBtn.disabled = true;
+    bulkBtn.disabled = stateSelect.disabled = providerSelect.disabled = validateBtn.disabled = true;
     bulkStatus.textContent = `Updating 0 / ${flagged.length}…`;
 
     let done = 0;
     for (const result of flagged) {
         const tr = document.querySelector(`#vld-tbody tr[data-id="${result.loc.id}"]`);
-        if (!tr) { done++; continue; }
-        const btn = tr.querySelector('.vld-btn-update');
-        if (!btn || btn.disabled) { done++; continue; }
+        const btn = tr?.querySelector('.vld-btn-update');
+        if (!btn || btn.disabled) continue;
 
-        await updateCoords(btn, result.loc.id, result.googleLat, result.googleLng);
-        done++;
+        if (await updateCoords(btn, result.loc.id, result.googleLat, result.googleLng, true)) done++;
         bulkStatus.textContent = `Updated ${done} / ${flagged.length}…`;
         await new Promise(res => setTimeout(res, 80));
     }
 
-    bulkStatus.textContent = `✅ Done — ${done} location(s) updated.`;
+    const failed = flagged.length - done;
+    bulkStatus.textContent = `${done} updated${failed ? `, ${failed} skipped or failed. Check the rows and retry.` : '.'}`;
     bulkBtn.disabled = false;
+    checkValidationReady();
+    updateSummary(parseFloat(thresholdInput.value) || 5);
 }
 
 /* ── Re-render visible rows based on filter ── */

@@ -54,7 +54,11 @@ final class AlbumPages
     private static function imageData(string $filename, ?StorageInterface $storage): string
     {
         if ($filename === '' || basename($filename) !== $filename) return '';
-        $paths = array_filter([MediaProcessor::originalStoragePath($filename, $storage), MediaProcessor::variantStoragePath($filename, 'display')]);
+        $paths = array_unique(array_filter([
+            MediaProcessor::originalStoragePath($filename, $storage),
+            MediaProcessor::variantStoragePath($filename, 'display'),
+            MediaProcessor::variantStoragePath($filename, 'card'),
+        ]));
         foreach ($paths as $path) {
             $local = ABSPATH . '/uploads/' . $path;
             $bytes = null;

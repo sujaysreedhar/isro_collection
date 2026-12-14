@@ -13,4 +13,7 @@ $activeModulesSlugs = json_decode($activeModulesJson, true);
 if (!is_array($activeModulesSlugs)) $activeModulesSlugs = [];
 
 $moduleManager = new ModuleManager($pdo, __DIR__ . '/../modules', $activeModulesSlugs);
-$moduleManager->bootActiveModules();
+// Module boot hooks can issue ALTER TABLE statements before the updater verifies the schema.
+if (!defined('COLLECTION_DB_UPDATE')) {
+    $moduleManager->bootActiveModules();
+}

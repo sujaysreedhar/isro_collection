@@ -5,10 +5,11 @@ foreach ($mediaItems as $media): ?>
     <a href="<?= SITE_URL ?>/item/<?= $media['item_id'] ?>" class="masonry-item group block relative bg-black/20 rounded-2xl overflow-hidden border border-white/10 shadow-sm hover:shadow-[0_8px_32px_rgba(0,0,0,0.4)] hover:border-glass-400/50 transition-all duration-500 hover:-translate-y-1">
         <?php if ($media['media_type'] === 'image'): ?>
             <?php 
-                $imgSrc = MediaProcessor::url($media['file_path'], 'card', 'image', $storage ?? null);
-                $displaySrc = MediaProcessor::url($media['file_path'], 'display', 'image', $storage ?? null);
+                $image = MediaProcessor::galleryImage($media['file_path'], $media['dimensions'] ?? null, $storage ?? null);
             ?>
-            <img src="<?= htmlspecialchars($imgSrc) ?>" srcset="<?= htmlspecialchars($imgSrc) ?> 640w, <?= htmlspecialchars($displaySrc) ?> 1200w" sizes="(max-width: 768px) 100vw, 33vw" alt="<?= htmlspecialchars($media['title']) ?>" class="w-full object-cover group-hover:scale-105 transition-transform duration-700 ease-in-out opacity-90 group-hover:opacity-100" loading="lazy">
+            <img src="<?= htmlspecialchars($image['src']) ?>"
+                 <?php if ($image['srcset']): ?>srcset="<?= htmlspecialchars($image['srcset']) ?>" sizes="(max-width: 768px) 100vw, 33vw"<?php endif; ?>
+                 alt="<?= htmlspecialchars($media['title']) ?>" class="w-full object-cover group-hover:scale-105 transition-transform duration-700 ease-in-out opacity-90 group-hover:opacity-100" loading="lazy">
         <?php elseif ($media['media_type'] === 'youtube'): ?>
             <?php 
                 preg_match('/(?:youtube\.com\/(?:[^\/]+\/.+\/|(?:v|e(?:mbed)?)\/|.*[?&]v=)|youtu\.be\/)([^"&?\/\s]{11})/i', $media['youtube_url'] ?? '', $matches);

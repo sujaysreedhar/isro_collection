@@ -30,8 +30,27 @@ $dimensions = getimagesize($fixtureRoot . '/uploads/thumbnails/' . $name);
 amCheck($dimensions[0] === 1200 && $dimensions[1] === 467, 'Preview retains wide cover proportions');
 amCheck(MediaProcessor::originalStoragePath($name) === 'original/img_1_0123456789abcdef.png', 'Current original naming resolved');
 amCheck(MediaProcessor::url($name, 'original') === SITE_URL . '/uploads/original/img_1_0123456789abcdef.png', 'Full-size URL uses untouched source');
+$mediaStorage = new LocalStorage($fixtureRoot . '/uploads', SITE_URL . '/uploads');
+amCheck(MediaProcessor::url($name, 'display', 'image', $mediaStorage) === SITE_URL . '/uploads/thumbnails/' . $name, 'Legacy display URL uses the 1200px image with LocalStorage');
+amCheck(MediaProcessor::url($name, 'thumbnails', 'image', $mediaStorage) === SITE_URL . '/uploads/thumbnails/img_1_0123456789abcdef_200.webp', 'Existing thumbnail URL still resolves to the 200px image');
+$largeName = 'img_1_0123456789abcdef_2400.webp';
+amCheck(MediaProcessor::url($largeName, 'original', 'image', $mediaStorage) === SITE_URL . '/uploads/original/img_1_0123456789abcdef.png', 'Large display images open the matching original');
+$missingOriginal = 'img_1_0000000000000000_2400.webp';
+amCheck(MediaProcessor::url($missingOriginal, 'original', 'image', $mediaStorage) === SITE_URL . '/uploads/thumbnails/' . $missingOriginal, 'Full view falls back to the large display image when the original is missing');
 amCheck(MediaProcessor::originalStoragePath('../secret.png') === null, 'Traversal rejected');
 amCheck(MediaProcessor::originalStoragePath('missing.png') === null, 'Missing originals stay unavailable');
+// Force both 1800px sources over the decoder budget, leaving room for the 640px card.
+$variants = $fixtureRoot . '/uploads/thumbnails/';
+amCheck(MediaProcessor::optimizeImage($original, $variants . $largeName, 2400, 2400), 'Large display generation');
+amCheck(MediaProcessor::optimizeImage($original, $variants . 'img_1_0123456789abcdef_640.webp', 640, 640), 'Card generation');
+$memoryLimit = ini_get('memory_limit');
+try {
+    ini_set('memory_limit', ((int)ceil(memory_get_usage(true) / 1048576) + 45) . 'M');
+    $html = AlbumPages::html([['id'=>1, 'image'=>$largeName, 'reg_number'=>'ST-1', 'title'=>'Cover']], AlbumPages::options([]));
+    amCheck(str_contains($html, 'data:image/jpeg;base64,'), 'A smaller card is embedded under memory pressure');
+} finally {
+    ini_set('memory_limit', $memoryLimit);
+}
 amCheck(AlbumPages::ids('7, 1, 2, 1') === [7,1,2], 'Album selection preserves requested order and removes duplicates');
 foreach (['', '1,abc', '-1', '0', implode(',', range(1,61)), '2147483648'] as $value) amReject(fn() => AlbumPages::ids($value), 'Invalid selection rejected');
 amReject(fn() => AlbumPages::options(['album_title'=>'', 'page_size'=>'A4']), 'Empty title rejected');
