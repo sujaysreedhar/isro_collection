@@ -220,7 +220,8 @@ class AutoBackupService
     }
 
     /**
-     * Keep only the 5 most recent backup folders and delete all others.
+     * Keep the 5 most recent backup folders, plus the newest one containing media.
+     * Media is backed up weekly, so daily database runs would otherwise push it out.
      */
     public function cleanupOldBackups(): void
     {
@@ -237,9 +238,19 @@ class AutoBackupService
         sort($dirs);
 
         // We want to keep the last 5, so we delete everything up to count - 5
-        $toDeleteCount = count($dirs) - 5;
-        for ($i = 0; $i < $toDeleteCount; $i++) {
-            $this->deleteDirectoryRecursive($dirs[$i]);
+        $toDelete = array_slice($dirs, 0, count($dirs) - 5);
+
+        $newestMediaDir = null;
+        foreach ($dirs as $dir) {
+            if (is_file($dir . DIRECTORY_SEPARATOR . 'media.zip')) {
+                $newestMediaDir = $dir;
+            }
+        }
+
+        foreach ($toDelete as $dir) {
+            if ($dir !== $newestMediaDir) {
+                $this->deleteDirectoryRecursive($dir);
+            }
         }
     }
 
@@ -411,7 +422,11 @@ class AutoBackupService
             throw new RuntimeException('Unable to write database dump.');
         }
 
+        // TIMESTAMP values are read in the session time zone, so match the UTC header below.
+        $sessionTimeZone = (string) $this->pdo->query('SELECT @@session.time_zone')->fetchColumn();
+
         try {
+            $this->pdo->exec("SET time_zone = '+00:00'");
             fwrite($handle, "-- Automatic Backup database export\n");
             fwrite($handle, '-- Generated: ' . gmdate('Y-m-d H:i:s') . " UTC\n\n");
             fwrite($handle, "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n");
@@ -430,6 +445,7 @@ class AutoBackupService
             fwrite($handle, "SET FOREIGN_KEY_CHECKS = 1;\n");
         } finally {
             fclose($handle);
+            $this->pdo->exec('SET time_zone = ' . $this->pdo->quote($sessionTimeZone));
         }
     }
 

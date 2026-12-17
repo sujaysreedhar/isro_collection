@@ -42,52 +42,51 @@ if ($showStats) {
 }
 require_once ThemeManager::getHeader();
 $continueItem = $featuredItems[0] ?? null;
+$atlasActive = in_array('postmark_atlas', json_decode($appSettings['active_modules'] ?? '[]', true) ?: [], true);
 ?>
 
 <main class="archive-page archive-home">
-    <div class="archive-intro<?= !$showStats ? ' archive-intro--simple' : '' ?>">
-        <section class="archive-hero archive-hero--<?= htmlspecialchars(in_array($heroStyle, ['split', 'centered', 'minimal'], true) ? $heroStyle : 'split') ?>" aria-labelledby="archive-title">
-            <img class="archive-hero-image" src="<?= htmlspecialchars($heroImgUrl) ?>" alt="" width="2061" height="763" fetchpriority="high">
-            <div class="archive-hero-content">
-                <p class="archive-eyebrow">My Collection <span></span></p>
-                <h1 id="archive-title"<?= $ts('hero_text_color') ? ' style="color:' . htmlspecialchars($ts('hero_text_color')) . '"' : '' ?>><?= htmlspecialchars($heroTitle) ?></h1>
-                <p class="archive-hero-description"<?= $ts('hero_tagline_color') ? ' style="color:' . htmlspecialchars($ts('hero_tagline_color')) . '"' : '' ?>><?= htmlspecialchars($heroTagline) ?></p>
+    <section class="archive-hero archive-hero--<?= htmlspecialchars(in_array($heroStyle, ['split', 'centered', 'minimal'], true) ? $heroStyle : 'split') ?>" aria-labelledby="archive-title">
+        <img class="archive-hero-image" src="<?= htmlspecialchars($heroImgUrl) ?>" alt="" width="2061" height="763" fetchpriority="high">
+        <div class="archive-hero-content">
+            <h1 id="archive-title"<?= $ts('hero_text_color') ? ' style="color:' . htmlspecialchars($ts('hero_text_color')) . '"' : '' ?>><?= htmlspecialchars($heroTitle) ?></h1>
+            <p class="archive-hero-description"<?= $ts('hero_tagline_color') ? ' style="color:' . htmlspecialchars($ts('hero_tagline_color')) . '"' : '' ?>><?= htmlspecialchars($heroTagline) ?></p>
+            <div class="archive-hero-actions">
                 <a class="archive-cta" href="<?= SITE_URL ?>/search.php">Explore the Collection <?= archiveUiIcon('arrow-right') ?></a>
+                <?php if ($atlasActive): ?><a class="archive-cta archive-cta--outline" href="<?= SITE_URL ?>/atlas.php"><?= archiveUiIcon('map') ?> Open the Atlas</a><?php endif; ?>
             </div>
-        </section>
+        </div>
+    </section>
 
-        <?php if ($showStats || $continueItem): ?>
-        <aside class="archive-sidebar" aria-label="Collection overview">
-            <?php if ($showStats): ?>
-            <div class="archive-stats archive-panel">
-                <dl>
-                    <div><?= archiveUiIcon('square-3-stack-3d') ?><dt>Items in Collection</dt><dd><?= number_format((int) $collectionStats['total_items']) ?></dd></div>
-                    <div><?= archiveUiIcon('photo') ?><dt>Items with Images</dt><dd><?= number_format((int) $collectionStats['with_images']) ?></dd></div>
-                    <div><?= archiveUiIcon('tag') ?><dt>Categories</dt><dd><?= number_format(count($homeCategories)) ?></dd></div>
-                    <div><?= archiveUiIcon('calendar-days') ?><dt>Latest Collection Year</dt><dd><?= htmlspecialchars($collectionStats['latest_year'] ?? 'N/A') ?></dd></div>
-                </dl>
-            </div>
-            <?php endif; ?>
-            <?php if ($continueItem): ?>
-            <a class="archive-continue archive-panel" data-archive-continue href="<?= SITE_URL ?>/item/<?= (int) $continueItem['id'] ?>">
-                <div class="archive-continue-text">
-                    <h2><?= archiveUiIcon('clock') ?> <span data-continue-heading>Start Exploring</span></h2>
-                    <p><span data-continue-title><?= htmlspecialchars($continueItem['title']) ?></span><span data-continue-reg><?= htmlspecialchars($continueItem['reg_number']) ?></span></p>
-                </div>
-                <?php if (!empty($continueItem['file_path'])): ?>
-                <img data-continue-image src="<?= htmlspecialchars(MediaProcessor::url($continueItem['file_path'], 'card', 'image', $storage ?? null)) ?>" alt="" width="140" height="95">
-                <?php endif; ?>
-                <span class="archive-round-arrow"><?= archiveUiIcon('chevron-right') ?></span>
-            </a>
-            <?php endif; ?>
-        </aside>
+    <?php if ($showStats || $continueItem): ?>
+    <section class="archive-overview archive-panel" aria-label="Collection overview">
+        <?php if ($showStats): ?>
+        <dl class="archive-stats">
+            <div><dt>Items</dt><dd><?= number_format((int) $collectionStats['total_items']) ?></dd></div>
+            <div><dt>With images</dt><dd><?= number_format((int) $collectionStats['with_images']) ?></dd></div>
+            <div><dt>Categories</dt><dd><?= number_format(count($homeCategories)) ?></dd></div>
+            <div><dt>Latest year</dt><dd><?= htmlspecialchars($collectionStats['latest_year'] ?? 'N/A') ?></dd></div>
+        </dl>
         <?php endif; ?>
-    </div>
+        <?php if ($continueItem): ?>
+        <a class="archive-continue" data-archive-continue href="<?= SITE_URL ?>/item/<?= (int) $continueItem['id'] ?>">
+            <?php if (!empty($continueItem['file_path'])): ?>
+            <img data-continue-image src="<?= htmlspecialchars(MediaProcessor::url($continueItem['file_path'], 'card', 'image', $storage ?? null)) ?>" alt="" width="96" height="68">
+            <?php endif; ?>
+            <div class="archive-continue-text">
+                <h2 data-continue-heading>Start Exploring</h2>
+                <p><span data-continue-title><?= htmlspecialchars($continueItem['title']) ?></span><span data-continue-reg><?= htmlspecialchars($continueItem['reg_number']) ?></span></p>
+            </div>
+            <span class="archive-round-arrow"><?= archiveUiIcon('chevron-right') ?></span>
+        </a>
+        <?php endif; ?>
+    </section>
+    <?php endif; ?>
 
     <?php if ($homeCategories): ?>
     <section class="archive-section" id="categories" aria-labelledby="categories-title">
         <div class="archive-section-heading">
-            <h2 id="categories-title"><?= archiveUiIcon('squares-2x2') ?> Browse by Category</h2>
+            <h2 id="categories-title">Browse by Category</h2>
             <a class="archive-text-link" href="<?= SITE_URL ?>/search.php">View All Categories <?= archiveUiIcon('arrow-right') ?></a>
         </div>
         <div class="archive-categories" style="--category-count:<?= min(5, count($homeCategories)) ?>">
@@ -97,8 +96,10 @@ $continueItem = $featuredItems[0] ?? null;
                     : (!empty($cat['sample_image']) ? MediaProcessor::url($cat['sample_image'], 'card', 'image', $storage ?? null) : '');
             ?>
             <a class="archive-category" href="<?= SITE_URL ?>/search.php?category_ids[]=<?= (int) $cat['id'] ?>">
-                <?php if ($categoryImage): ?><img src="<?= htmlspecialchars($categoryImage) ?>" alt="" width="360" height="180" loading="lazy"><?php endif; ?>
-                <div class="archive-category-label"><?= archiveUiIcon('square-3-stack-3d') ?><h3><?= htmlspecialchars($cat['name']) ?></h3><span><?= number_format((int) $cat['item_count']) ?> item<?= (int) $cat['item_count'] === 1 ? '' : 's' ?></span></div>
+                <div class="archive-category-image">
+                    <?php if ($categoryImage): ?><img src="<?= htmlspecialchars($categoryImage) ?>" alt="" width="360" height="240" loading="lazy"><?php else: ?><?= archiveUiIcon('square-3-stack-3d') ?><?php endif; ?>
+                </div>
+                <div class="archive-category-label"><h3><?= htmlspecialchars($cat['name']) ?></h3><span><?= number_format((int) $cat['item_count']) ?> item<?= (int) $cat['item_count'] === 1 ? '' : 's' ?></span></div>
             </a>
             <?php endforeach; ?>
         </div>
@@ -107,7 +108,7 @@ $continueItem = $featuredItems[0] ?? null;
 
     <section class="archive-section" aria-labelledby="recent-title">
         <div class="archive-section-heading">
-            <h2 id="recent-title"><?= archiveUiIcon('clock') ?> Recently Added Items</h2>
+            <h2 id="recent-title">Recently Added Items</h2>
             <a class="archive-text-link" href="<?= SITE_URL ?>/search.php">View All <?= archiveUiIcon('arrow-right') ?></a>
         </div>
         <?php if ($featuredItems): ?>
@@ -116,16 +117,15 @@ $continueItem = $featuredItems[0] ?? null;
             <a href="<?= SITE_URL ?>/item/<?= (int) $featured['id'] ?>" class="archive-item-card archive-panel">
                 <div class="archive-card-image">
                     <?php if (!empty($featured['file_path'])): ?>
-                    <img src="<?= htmlspecialchars(MediaProcessor::url($featured['file_path'], 'card', 'image', $storage ?? null)) ?>" alt="<?= htmlspecialchars($featured['title']) ?>" width="180" height="150" loading="lazy">
+                    <img src="<?= htmlspecialchars(MediaProcessor::url($featured['file_path'], 'card', 'image', $storage ?? null)) ?>" alt="<?= htmlspecialchars($featured['title']) ?>" width="360" height="240" loading="lazy">
                     <?php else: ?><?= archiveUiIcon('photo') ?><?php endif; ?>
                     <?php if (class_exists('HookRegistry')) HookRegistry::doAction('item_card_badge', $featured); ?>
                 </div>
                 <div class="archive-card-content">
                     <span class="archive-reg"><?= htmlspecialchars($featured['reg_number']) ?></span>
                     <h3><?= htmlspecialchars($featured['title']) ?></h3>
-                    <?php if (!empty($featured['production_date'])): ?><p class="archive-card-date"><?= archiveUiIcon('calendar-days') ?> <?= htmlspecialchars(archiveUiDate($featured['production_date'])) ?></p><?php endif; ?>
+                    <?php if (!empty($featured['production_date'])): ?><p class="archive-card-date"><?= htmlspecialchars(archiveUiDate($featured['production_date'])) ?></p><?php endif; ?>
                 </div>
-                <span class="archive-round-arrow"><?= archiveUiIcon('chevron-right') ?></span>
             </a>
             <?php endforeach; ?>
         </div>
@@ -133,6 +133,6 @@ $continueItem = $featuredItems[0] ?? null;
         <div class="archive-empty archive-panel"><?= archiveUiIcon('book-open') ?><h3>No items available yet</h3><p>New additions to the collection will appear here.</p></div>
         <?php endif; ?>
     </section>
-    <?php if (class_exists('HookRegistry')) HookRegistry::doAction('home_page_sections'); ?>
+    <div class="archive-modules"><?php if (class_exists('HookRegistry')) HookRegistry::doAction('home_page_sections'); ?></div>
 </main>
 <?php require_once ThemeManager::getFooter(); ?>

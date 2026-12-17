@@ -9,14 +9,120 @@
         return [lat, lng];
     }
 
+    // Imported records spell one state several ways: "KERALA", "Kerala", "Jammu & Kashmir".
+    function stateKey(name) {
+        return String(name ?? '').replace(/&/g, ' and ').trim().replace(/\s+/g, ' ').toLowerCase();
+    }
+
     function matches(location, filters) {
         const acquired = Number(location.is_acquired) === 1;
         if (filters.status === 'collected' && !acquired) return false;
         if (filters.status === 'seeking' && acquired) return false;
-        if (filters.state && location.state !== filters.state) return false;
+        if (filters.state && stateKey(location.state) !== stateKey(filters.state)) return false;
         const text = ['post_office', 'ppc_name', 'district', 'state', 'pin_code', 'linked_item_title']
             .map(key => String(location[key] ?? '')).join(' ').toLowerCase();
         return String(filters.query || '').trim().toLowerCase().split(/\s+/).every(term => text.includes(term));
+    }
+
+    // Counts every location, including ones that cannot be drawn on the map.
+    function progress(locations) {
+        const overall = {total: 0, collected: 0, unmapped: 0};
+        const groups = new Map();
+        locations.forEach(location => {
+            const spelling = String(location.state ?? '').trim();
+            const key = stateKey(spelling);
+            if (!groups.has(key)) groups.set(key, {total: 0, collected: 0, unmapped: 0, spellings: new Map()});
+            const spellings = groups.get(key).spellings;
+            spellings.set(spelling, (spellings.get(spelling) || 0) + 1);
+            const mapped = coordinates(location) !== null;
+            const collected = Number(location.is_acquired) === 1;
+            [overall, groups.get(key)].forEach(count => {
+                count.total++;
+                if (collected) count.collected++;
+                if (!mapped) count.unmapped++;
+            });
+        });
+        // Label each state with its commonest spelling, avoiding all capitals when there is a choice.
+        const capitals = text => text === text.toUpperCase();
+        const states = [...groups.values()].map(({spellings, ...count}) => ({
+            name: [...spellings].sort((a, b) => capitals(a[0]) - capitals(b[0]) || b[1] - a[1])[0][0], ...count
+        }));
+        return {...overall, states};
+    }
+
+    // Rounding must never claim 100% early or hide a first find as 0%.
+    function percentLabel(count) {
+        if (!count.total || !count.collected) return '0%';
+        if (count.collected === count.total) return '100%';
+        const percent = Math.floor(count.collected / count.total * 100);
+        return percent < 1 ? '<1%' : percent + '%';
+    }
+
+    function sortStates(states, order) {
+        const byName = (a, b) => (a.name === '') - (b.name === '') || a.name.localeCompare(b.name);
+        const ratio = state => state.collected / state.total;
+        return [...states].sort((a, b) => {
+            if (order === 'complete') return ratio(b) - ratio(a) || b.total - a.total || byName(a, b);
+            if (order === 'remaining') return (b.total - b.collected) - (a.total - a.collected) || byName(a, b);
+            return byName(a, b);
+        });
+    }
+
+    // onSelect is null when there is no map to filter; the rows are then plain text.
+    function setupProgress(locations, onSelect) {
+        const counts = progress(locations);
+        const list = document.getElementById('atlas-states-list');
+        const sort = document.getElementById('atlas-states-sort');
+        const rows = new Map();
+        const node = (tag, text, className) => {
+            const element = document.createElement(tag);
+            if (text != null) element.textContent = text;
+            if (className) element.className = className;
+            return element;
+        };
+        const width = count => (count.collected / count.total * 100) + '%';
+        if (counts.total) {
+            const remaining = counts.total - counts.collected;
+            const complete = counts.states.filter(state => state.name && state.collected === state.total).length;
+            const details = [remaining ? remaining.toLocaleString() + ' still to find' : 'Every location collected'];
+            if (complete) details.push(complete + (complete === 1 ? ' state complete' : ' states complete'));
+            if (counts.unmapped) details.push(counts.unmapped.toLocaleString() + (counts.unmapped === 1 ? ' location counted here is' : ' locations counted here are') + ' not on the map yet');
+            document.getElementById('atlas-progress-count').textContent = counts.collected.toLocaleString() + ' of ' + counts.total.toLocaleString() + ' collected';
+            document.getElementById('atlas-progress-percent').textContent = percentLabel(counts);
+            document.getElementById('atlas-progress-detail').textContent = details.join(' · ');
+            const bar = document.getElementById('atlas-progress-bar');
+            bar.setAttribute('aria-valuemax', counts.total);
+            bar.setAttribute('aria-valuenow', counts.collected);
+            bar.setAttribute('aria-valuetext', counts.collected + ' of ' + counts.total + ' collected');
+            bar.firstElementChild.style.width = width(counts);
+
+            counts.states.forEach(state => {
+                const item = node('li');
+                const selectable = Boolean(onSelect && state.name && state.unmapped < state.total);
+                const row = node(selectable ? 'button' : 'div', null, 'atlas-state');
+                row.appendChild(node('span', state.name || 'State not recorded', 'atlas-state-name'));
+                row.appendChild(node('span', state.collected + ' of ' + state.total, 'atlas-state-count'));
+                const track = node('span', null, 'atlas-bar');
+                track.setAttribute('aria-hidden', 'true');
+                track.appendChild(node('span')).style.width = width(state);
+                row.appendChild(track);
+                if (state.unmapped === state.total) row.appendChild(node('small', 'Not on the map yet'));
+                if (selectable) {
+                    row.type = 'button';
+                    row.setAttribute('aria-pressed', 'false');
+                    row.addEventListener('click', () => onSelect(state.name));
+                    rows.set(state.name, row);
+                }
+                item.appendChild(row);
+                state.item = item;
+            });
+            const arrange = () => list.replaceChildren(...sortStates(counts.states, sort.value).map(state => state.item));
+            sort.addEventListener('change', () => { arrange(); list.scrollTop = 0; });
+            arrange();
+            document.getElementById('atlas-progress').hidden = false;
+            document.getElementById('atlas-states').hidden = false;
+        }
+        return name => rows.forEach((row, state) => row.setAttribute('aria-pressed', String(state === name)));
     }
 
     function safeImageUrl(value, base) {
@@ -36,12 +142,23 @@
             notice.textContent = message;
             notice.hidden = !message;
         }
+        const config = JSON.parse(dataElement.textContent);
         if (!root.L || !root.AtlasText) {
+            setupProgress(config.locations, null);
             summary.textContent = 'Map unavailable';
             tell('The map could not load. Check your connection and reload this page.');
             return;
         }
-        const config = JSON.parse(dataElement.textContent);
+        // Show the state list before Leaflet measures the space left for the map.
+        const markState = setupProgress(config.locations, name => {
+            clearTimeout(searchTimer);
+            state.value = state.value === name ? '' : name;
+            render(true);
+            hideSuggestions();
+            // On small screens the list sits below the map.
+            const box = map.getContainer().getBoundingClientRect();
+            if (box.top < 0 || box.top > root.innerHeight / 2) map.getContainer().scrollIntoView({block: 'center'});
+        });
         const L = root.L;
         const map = L.map('frontendAtlasMap').setView([20.5937, 78.9629], 5);
         const tiles = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -79,7 +196,8 @@
         let activeSuggestion = -1;
         let searchTimer;
 
-        [...new Set(entries.map(entry => entry.location.state).filter(Boolean))].sort((a, b) => a.localeCompare(b)).forEach(name => {
+        // Same names as the progress rows, so selecting a row always finds its option.
+        sortStates(progress(config.locations).states, 'name').filter(group => group.name && group.unmapped < group.total).forEach(({name}) => {
             const option = document.createElement('option');
             option.value = name;
             option.textContent = name;
@@ -174,6 +292,7 @@
             filters.query = search.value;
             filters.status = status.value;
             filters.state = state.value;
+            markState(state.value);
             map.closePopup();
             markers.clearLayers();
             visible = entries.filter(entry => matches(entry.location, filters));
@@ -279,7 +398,7 @@
         render(true);
     }
 
-    const api = {coordinates, matches, safeImageUrl, init};
+    const api = {coordinates, matches, progress, percentLabel, sortStates, safeImageUrl, init};
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     root.AtlasPublic = api;
     if (typeof document !== 'undefined') {

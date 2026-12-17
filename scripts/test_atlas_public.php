@@ -24,7 +24,7 @@ foreach (['default', 'dark', 'glass', 'modern_blue'] as $testTheme) {
     include __DIR__ . '/../themes/' . $testTheme . '/atlas.php';
     $html = ob_get_clean();
     checkAtlas(!str_contains($html, 'cartocdn.com'), "$testTheme must not load API-gated CARTO tiles");
-    foreach (['atlas-search-input', 'atlas-search-dropdown', 'atlas-state', 'atlas-status', 'atlas-show-all', 'atlas-summary', 'frontendAtlasMap'] as $id) {
+    foreach (['atlas-search-input', 'atlas-search-dropdown', 'atlas-state', 'atlas-status', 'atlas-show-all', 'atlas-summary', 'frontendAtlasMap', 'atlas-progress', 'atlas-progress-bar', 'atlas-states', 'atlas-states-sort', 'atlas-states-list'] as $id) {
         checkAtlas(str_contains($html, 'id="' . $id . '"'), "$testTheme missing $id");
     }
     checkAtlas(!str_contains($html, '</script><script>alert(1)</script>'), 'Location data must not escape its JSON script');

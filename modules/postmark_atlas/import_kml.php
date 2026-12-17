@@ -8,11 +8,11 @@
  * Step 3 (POST confirm) — Apply the stored plan, show results
  */
 
-if (!defined('SITE_URL')) {
-    require_once __DIR__ . '/../../config/config.php';
+// Only reachable through admin/module_page.php, which checks the login and CSRF token.
+if (!defined('SITE_URL') || empty($_SESSION['admin_id'])) {
+    http_response_code(403);
+    exit('Access denied.');
 }
-
-if (session_status() === PHP_SESSION_NONE) session_start();
 
 global $pdo;
 
@@ -25,8 +25,8 @@ if (!function_exists('ppcFetchUrl')) {
                 CURLOPT_RETURNTRANSFER => true,
                 CURLOPT_TIMEOUT        => 45,
                 CURLOPT_USERAGENT      => 'PostmarkAtlasImporter/3.0',
-                CURLOPT_SSL_VERIFYPEER => false,
-                CURLOPT_SSL_VERIFYHOST => false,
+                CURLOPT_SSL_VERIFYPEER => true,
+                CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_FOLLOWLOCATION => true,
                 CURLOPT_MAXREDIRS      => 5,
             ]);
@@ -38,7 +38,7 @@ if (!function_exists('ppcFetchUrl')) {
         // Fallback
         $ctx = stream_context_create([
             'http' => ['method' => 'GET', 'header' => "User-Agent: PostmarkAtlasImporter/3.0\r\n", 'timeout' => 45],
-            'ssl'  => ['verify_peer' => false, 'verify_peer_name' => false],
+            'ssl'  => ['verify_peer' => true, 'verify_peer_name' => true],
         ]);
         return @file_get_contents($url, false, $ctx);
     }

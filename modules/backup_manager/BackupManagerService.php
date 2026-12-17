@@ -215,7 +215,11 @@ class BackupManagerService
             throw new RuntimeException('Unable to write database dump.');
         }
 
+        // TIMESTAMP values are read in the session time zone, so match the UTC header below.
+        $sessionTimeZone = (string) $this->pdo->query('SELECT @@session.time_zone')->fetchColumn();
+
         try {
+            $this->pdo->exec("SET time_zone = '+00:00'");
             fwrite($handle, "-- Collection backup database export\n");
             fwrite($handle, '-- Generated: ' . gmdate('Y-m-d H:i:s') . " UTC\n\n");
             fwrite($handle, "SET SQL_MODE = 'NO_AUTO_VALUE_ON_ZERO';\n");
@@ -234,6 +238,7 @@ class BackupManagerService
             fwrite($handle, "SET FOREIGN_KEY_CHECKS = 1;\n");
         } finally {
             fclose($handle);
+            $this->pdo->exec('SET time_zone = ' . $this->pdo->quote($sessionTimeZone));
         }
     }
 
